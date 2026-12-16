@@ -28,7 +28,14 @@ cd DevZedOps
 bash install.sh
 ```
 
-Then open Zed. It installs the extensions on its first start.
+Then open a project:
+
+```bash
+dev ~/projects/my-app   # opens that folder in Zed
+dev                     # opens the root of the git repository you are in
+```
+
+Zed installs the extensions on its first start.
 
 Want to see what would change first? Run `bash install.sh --dry-run`.
 
@@ -36,7 +43,8 @@ Want to see what would change first? Run `bash install.sh --dry-run`.
 
 1. **Installs Zed** with the official installer from zed.dev, into `~/.local`, if it is not there yet. Zed then keeps itself up to date.
 2. **Writes the settings** to `~/.config/zed/settings.json`. An existing file is kept as `settings.json.bak.<date>` before being replaced.
-3. **Installs the tools** the language servers call, with Homebrew, only when they are missing: `go`, `gopls`, `golangci-lint`, `ansible`, `ansible-lint`, `shellcheck`. Skip this step with `--no-tools`.
+3. **Adds the `dev` command** to `~/.local/bin`. A `dev` that already exists and is not this one is left alone.
+4. **Installs the tools** the language servers call, with Homebrew, only when they are missing: `go`, `gopls`, `golangci-lint`, `ansible`, `ansible-lint`, `shellcheck`. Skip this step with `--no-tools`.
 
 It is safe to run again: what is already in place is left alone, and the final recap shows `changed=0`.
 
@@ -68,6 +76,8 @@ Plus a few habits: autosave after one second, format on save, errors at the end 
 
 ```
 install.sh          # entry point
+bin/
+└── dev             # dev <folder>: open a project in Zed
 lib/
 ├── output.sh       # TASK / PLAY RECAP console output
 ├── zed.sh          # Zed and its settings file
