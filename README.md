@@ -11,6 +11,18 @@ Zed is a fast, open source code editor written in Rust. This repository turns a 
 ## Quick install
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/WhiteMuush/DevZedOps/main/install.sh | bash
+```
+
+Options go after `bash -s --`, for example a dry run:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/WhiteMuush/DevZedOps/main/install.sh | bash -s -- --dry-run
+```
+
+Prefer to read before running? Clone it instead:
+
+```bash
 git clone https://github.com/WhiteMuush/DevZedOps.git
 cd DevZedOps
 bash install.sh

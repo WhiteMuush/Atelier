@@ -1,6 +1,28 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+readonly ARCHIVE_URL="${DEVZEDOPS_ARCHIVE_URL:-https://github.com/WhiteMuush/DevZedOps/archive/refs/heads/main.tar.gz}"
+
+# Run through `curl | bash`: only this file arrived, so fetch the whole
+# repository into a temporary folder and run the installer from there.
+bootstrap_from_archive() {
+    local tmp status=0
+    tmp="$(mktemp -d)"
+    printf 'Downloading DevZedOps from %s\n' "${ARCHIVE_URL}" >&2
+    if ! curl -fsSL "${ARCHIVE_URL}" | tar -xz -C "${tmp}" --strip-components=1; then
+        rm -rf "${tmp}"
+        printf 'ERROR: download failed (is the repository public?)\n' >&2
+        exit 2
+    fi
+    bash "${tmp}/install.sh" "$@" || status=$?
+    rm -rf "${tmp}"
+    exit "${status}"
+}
+
+if [[ -z "${BASH_SOURCE[0]:-}" || ! -f "$(dirname "${BASH_SOURCE[0]}")/lib/output.sh" ]]; then
+    bootstrap_from_archive "$@"
+fi
+
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly REPO_DIR
 
