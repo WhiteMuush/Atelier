@@ -81,6 +81,7 @@ bin/
 lib/
 ├── output.sh       # TASK / PLAY RECAP console output
 ├── zed.sh          # Zed and its settings file
+├── launcher.sh     # installs the dev command
 └── tools.sh        # Homebrew tools
 zed/
 └── settings.json   # the configuration itself, commented
