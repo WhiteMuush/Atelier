@@ -1,0 +1,125 @@
+// DevZedOps: Zed settings for Dev and Ops work.
+// Installed by install.sh into ~/.config/zed/settings.json.
+// Change anything here, or through Zed's settings UI (ctrl-,).
+{
+  // Look and feel
+  "base_keymap": "VSCode",
+  "ui_font_size": 16,
+  "buffer_font_size": 15,
+  "theme": {
+    "mode": "system",
+    "light": "Gruvbox Light",
+    "dark": "Gruvbox Dark"
+  },
+
+  // Privacy: crash reports only, no usage metrics
+  "telemetry": {
+    "diagnostics": true,
+    "metrics": false
+  },
+
+  // Claude Code in the Agent panel
+  "agent_servers": {
+    "claude-acp": {
+      "type": "registry"
+    }
+  },
+
+  // Editing habits
+  "autosave": { "after_delay": { "milliseconds": 1000 } },
+  "format_on_save": "on",
+  "ensure_final_newline_on_save": true,
+  "remove_trailing_whitespace_on_save": true,
+  "show_whitespaces": "boundary",
+  "inlay_hints": { "enabled": true },
+  // Errors shown at the end of the line, like Error Lens in VS Code
+  "diagnostics": { "inline": { "enabled": true } },
+
+  // Installed by Zed on its next start. Python (basedpyright + Ruff), Go (gopls),
+  // YAML, JSON, Bash and Markdown are built in and need nothing here.
+  "auto_install_extensions": {
+    "ansible": true,
+    "docker-compose": true,
+    "dockerfile": true,
+    "env": true,
+    "git-firefly": true,
+    "golangci-lint": true,
+    "helm": true,
+    "log": true,
+    "make": true,
+    "nginx": true,
+    "terraform": true,
+    "toml": true
+  },
+
+  // YAML files that belong to a tool, recognised by their path
+  "file_types": {
+    "Ansible": [
+      "**.ansible.yml",
+      "**.ansible.yaml",
+      "**/defaults/*.yml",
+      "**/defaults/*.yaml",
+      "**/meta/*.yml",
+      "**/meta/*.yaml",
+      "**/tasks/*.yml",
+      "**/tasks/*.yaml",
+      "**/handlers/*.yml",
+      "**/handlers/*.yaml",
+      "**/group_vars/*.yml",
+      "**/group_vars/*.yaml",
+      "**/playbooks/*.yml",
+      "**/playbooks/*.yaml",
+      "**playbook*.yml",
+      "**playbook*.yaml"
+    ],
+    "Helm": [
+      "**/templates/**/*.tpl",
+      "**/templates/**/*.yaml",
+      "**/templates/**/*.yml",
+      "**/helmfile.d/**/*.yaml",
+      "**/helmfile.d/**/*.yml",
+      "**/values*.yaml",
+      "**/values*.yml"
+    ],
+    "Dockerfile": ["Dockerfile.*", "*.dockerfile", "Containerfile"]
+  },
+
+  "languages": {
+    "Go": {
+      "language_servers": ["gopls", "golangci-lint"]
+    },
+    "Python": {
+      "formatter": { "language_server": { "name": "ruff" } }
+    }
+  },
+
+  "lsp": {
+    "golangci-lint": {
+      "initialization_options": {
+        "command": [
+          "golangci-lint",
+          "run",
+          "--output.json.path",
+          "stdout",
+          "--show-stats=false",
+          "--output.text.path="
+        ]
+      }
+    },
+    "yaml-language-server": {
+      "settings": {
+        "yaml": {
+          "schemas": {
+            "kubernetes": ["**/k8s/**/*.yaml", "**/k8s/**/*.yml", "**/manifests/**/*.yaml", "**/manifests/**/*.yml"],
+            "https://raw.githubusercontent.com/ansible/ansible-lint/main/src/ansiblelint/schemas/inventory.json": [
+              "**/inventory/*.yml",
+              "**/inventory/*.yaml",
+              "hosts.yml",
+              "hosts.yaml"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

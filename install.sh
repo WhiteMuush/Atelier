@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly REPO_DIR
+
+# shellcheck source=lib/output.sh
+source "${REPO_DIR}/lib/output.sh"
+# shellcheck source=lib/zed.sh
+source "${REPO_DIR}/lib/zed.sh"
+# shellcheck source=lib/tools.sh
+source "${REPO_DIR}/lib/tools.sh"
+
+ZED_CONFIG_DIR="${ZED_CONFIG_DIR:-${HOME}/.config/zed}"
+DRY_RUN=false
+WITH_TOOLS=true
+
+usage() {
+    cat <<EOF
+Usage: bash install.sh [--dry-run] [--no-tools]
+
+Installs Zed, the DevZedOps settings and the tools its language servers need.
+Safe to run again: what is already in place is left alone.
+
+  --dry-run   show what would change, change nothing
+  --no-tools  skip the Homebrew tools (go, gopls, golangci-lint, ansible, ansible-lint, shellcheck)
+  -h, --help  this help
+
+Environment: ZED_CONFIG_DIR (default ~/.config/zed), NO_COLOR.
+EOF
+}
+
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --dry-run) DRY_RUN=true ;;
+            --no-tools) WITH_TOOLS=false ;;
+            -h | --help) usage; exit 0 ;;
+            *) usage >&2; die "unknown option: $1" ;;
+        esac
+        shift
+    done
+}
+
+check_platform() {
+    case "$(uname -s)" in
+        Linux | Darwin) ;;
+        *) die "unsupported system: $(uname -s), Linux and macOS only" ;;
+    esac
+    command -v curl >/dev/null 2>&1 || die "curl is required"
+}
+
+ensure_tools_if_wanted() {
+    if [[ "${WITH_TOOLS}" == true ]]; then
+        ensure_tools
+    else
+        task "tools : linters and toolchains on PATH"
+        out_skipping "tools" "--no-tools given"
+    fi
+}
+
+next_steps() {
+    [[ "${RECAP_FAILED}" -eq 0 ]] || return 0
+    printf '\nOpen Zed: it installs the extensions on its first start.\n'
+}
+
+main() {
+    parse_args "$@"
+    setup_colors
+    check_platform
+    ensure_zed
+    ensure_settings
+    ensure_tools_if_wanted
+    play_recap
+    next_steps
+    [[ "${RECAP_FAILED}" -eq 0 ]]
+}
+
+main "$@"
