@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly ARCHIVE_URL="${DEVZEDOPS_ARCHIVE_URL:-https://github.com/WhiteMuush/DevZedOps/archive/refs/heads/main.tar.gz}"
+readonly ARCHIVE_URL="${ATELIER_ARCHIVE_URL:-https://github.com/WhiteMuush/Atelier/archive/refs/heads/main.tar.gz}"
 
 # Run through `curl | bash`: only this file arrived, so fetch the whole
 # repository into a temporary folder and run the installer from there.
 bootstrap_from_archive() {
     local tmp status=0
     tmp="$(mktemp -d)"
-    printf 'Downloading DevZedOps from %s\n' "${ARCHIVE_URL}" >&2
+    printf 'Downloading Atelier from %s\n' "${ARCHIVE_URL}" >&2
     if ! curl -fsSL "${ARCHIVE_URL}" | tar -xz -C "${tmp}" --strip-components=1; then
         rm -rf "${tmp}"
         printf 'ERROR: download failed (is the repository public?)\n' >&2
@@ -44,7 +44,7 @@ usage() {
     cat <<EOF
 Usage: bash install.sh [--dry-run] [--no-tools]
 
-Installs Zed, the DevZedOps settings, the \`dev\` command and the tools its language servers need.
+Installs Zed, the Atelier settings, the \`dev\` command and the tools its language servers need.
 Safe to run again: what is already in place is left alone.
 
   --dry-run   show what would change, change nothing

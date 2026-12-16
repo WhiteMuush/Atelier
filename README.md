@@ -1,6 +1,6 @@
 <img src="https://cdn.simpleicons.org/zedindustries/084CCF" width="80" align="left" alt="" />
 
-### DevZedOps
+### Atelier
 
 **A ready-to-use Zed setup for Dev and Ops work, installed with one command.**
 
@@ -11,20 +11,20 @@ Zed is a fast, open source code editor written in Rust. This repository turns a 
 ## Quick install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/WhiteMuush/DevZedOps/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/WhiteMuush/Atelier/main/install.sh | bash
 ```
 
 Options go after `bash -s --`, for example a dry run:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/WhiteMuush/DevZedOps/main/install.sh | bash -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/WhiteMuush/Atelier/main/install.sh | bash -s -- --dry-run
 ```
 
 Prefer to read before running? Clone it instead:
 
 ```bash
-git clone https://github.com/WhiteMuush/DevZedOps.git
-cd DevZedOps
+git clone https://github.com/WhiteMuush/Atelier.git
+cd Atelier
 bash install.sh
 ```
 
@@ -54,7 +54,7 @@ ok:        [go] /home/linuxbrew/.linuxbrew/bin/go
 changed:   [gopls] installed with brew
 
 PLAY RECAP ***********************************************************
-devzedops  : ok=7   changed=1   skipped=0   failed=0
+atelier    : ok=7   changed=1   skipped=0   failed=0
 ```
 
 ## What you get

@@ -62,6 +62,6 @@ run() {
 play_recap() {
     local stars="**********************************************************************"
     printf '\nPLAY RECAP %s\n' "${stars:11}"
-    printf 'devzedops  : ok=%-3s changed=%-3s skipped=%-3s failed=%s\n' \
+    printf 'atelier    : ok=%-3s changed=%-3s skipped=%-3s failed=%s\n' \
         "${RECAP_OK}" "${RECAP_CHANGED}" "${RECAP_SKIPPED}" "${RECAP_FAILED}"
 }

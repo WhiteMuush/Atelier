@@ -9,7 +9,7 @@ find_zed() {
     elif [[ -x "${HOME}/.local/bin/zed" ]]; then
         printf '%s' "${HOME}/.local/bin/zed"
     else
-        printf 'dev: zed not found, run the DevZedOps installer\n' >&2
+        printf 'dev: zed not found, run the Atelier installer\n' >&2
         exit 1
     fi
 }
