@@ -1,8 +1,8 @@
-<img src="https://cdn.simpleicons.org/zedindustries/084CCF" width="80" align="left" alt="" />
+<img src="assets/logo.svg" width="80" align="left" alt="Atelier logo" />
 
 ### Atelier
 
-**A ready-to-use Zed setup for Dev and Ops work, installed with one command.**
+**Your DevOps workshop, ready in one command.**
 
 <br clear="all" />
 
