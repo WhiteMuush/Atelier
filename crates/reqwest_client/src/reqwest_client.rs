@@ -1,3 +1,5 @@
+mod egress_guard;
+
 use std::error::Error;
 use std::sync::{LazyLock, OnceLock};
 use std::{borrow::Cow, mem, pin::Pin, task::Poll, time::Duration};
@@ -272,6 +274,10 @@ impl http_client::HttpClient for ReqwestClient {
         'static,
         anyhow::Result<http_client::Response<http_client::AsyncBody>>,
     > {
+        if let Err(message) = egress_guard::check(req.uri()) {
+            log::warn!("{message}");
+            return futures::future::ready(Err(anyhow!(message))).boxed();
+        }
         let (parts, body) = req.into_parts();
 
         let mut request_builder = self.client.request(parts.method, parts.uri.to_string());

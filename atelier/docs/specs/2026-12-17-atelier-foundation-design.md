@@ -137,9 +137,12 @@ blocks anything missed, and a test proves the result.
 | AI agent panel (Claude Code and others) | off by default; works only after the user configures a provider, knowing their code then goes to that provider |
 | DevOps tools | git, kubectl, glab, gh, terraform talk to the user's own servers, when the user acts |
 
-**Central guard.** The shared HTTP client (`crates/http_client`) refuses
-any request to Zed Industries hosts (`zed.dev` and its subdomains), except
-the extension endpoints when the request comes from a user action. A
+**Central guard.** The editor's HTTP client (`crates/reqwest_client`, the
+implementation behind the external `http_client` trait) refuses any request
+to Zed Industries hosts (`zed.dev` and its subdomains), except the extension
+catalogue (`api.zed.dev/extensions...`). The automatic extension update
+check is cut at its source, so the catalogue is only reached when the user
+opens the Extensions page or installs an extension. A
 request refused by the guard is logged with its URL, so a new call added
 by a future Zed version shows up in the log instead of leaving silently.
 

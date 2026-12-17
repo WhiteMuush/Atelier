@@ -23,7 +23,7 @@ check-all:
 
 # Unit tests of the Atelier crates
 test:
-    {{ box }} cargo test --package {{ crate }} --package http_client --jobs {{ jobs }}
+    {{ box }} cargo test --package {{ crate }} --package reqwest_client --jobs {{ jobs }}
 
 # Strict clippy on the dashboard crate, as Zed's CI runs it
 clippy:
