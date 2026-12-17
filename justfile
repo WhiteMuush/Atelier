@@ -1,0 +1,46 @@
+# Atelier: `just` lists the recipes. Builds run inside the atelier-build distrobox.
+
+box := "distrobox enter atelier-build -- env PATH=" + env("HOME") + "/.cargo/bin:/usr/bin:/bin"
+crate := "atelier_dashboard"
+jobs := env("JOBS", "8")
+
+[private]
+default:
+    @just --list --unsorted
+
+# Create the build container and install its packages (once)
+deps:
+    distrobox create --yes --name atelier-build --image registry.fedoraproject.org/fedora-toolbox:44 || true
+    distrobox enter atelier-build -- bash atelier/build/deps.sh
+
+# Fast compile check of the dashboard crate
+check:
+    {{ box }} cargo check --package {{ crate }} --tests --jobs {{ jobs }}
+
+# Compile check of the whole editor
+check-all:
+    {{ box }} cargo check --package zed --jobs {{ jobs }}
+
+# Unit tests of the Atelier crates
+test:
+    {{ box }} cargo test --package {{ crate }} --package http_client --jobs {{ jobs }}
+
+# Strict clippy on the dashboard crate, as Zed's CI runs it
+clippy:
+    {{ box }} nice -n 10 ./script/clippy --package {{ crate }} --jobs {{ jobs }}
+
+# Format the dashboard crate
+fmt:
+    {{ box }} cargo fmt --package {{ crate }}
+
+# Release build of the editor (long: about an hour the first time)
+build:
+    {{ box }} nice -n 10 cargo build --release --package zed --package cli --jobs {{ jobs }}
+
+# shellcheck every Atelier script
+lint:
+    shellcheck -x atelier/install.sh atelier/lib/*.sh atelier/build/*.sh
+
+# Install Zed-free settings, extensions and tools (the classic installer)
+setup:
+    bash atelier/install.sh
