@@ -48,3 +48,7 @@ setup:
 # Install the release build: ~/.local/atelier.app, `atelier` command, app menu entry
 install: build
     bash atelier/build/install-editor.sh
+
+# Foundation audits on the release build: panic, network, branding, Zed config
+audit:
+    {{ box }} bash atelier/audit/run.sh
