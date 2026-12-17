@@ -6,6 +6,8 @@ use settings::{IntoGpui, RegisterSetting, Settings};
 pub struct MarkdownPreviewSettings {
     /// Whether to automatically open Markdown files in the preview.
     pub open_markdown_files_in_preview: bool,
+    /// Whether to open Markdown files with a live preview beside the source.
+    pub open_markdown_files_side_by_side: bool,
     /// The maximum width of the rendered markdown content, or `None` to render
     /// content edge to edge.
     pub max_width: Option<Pixels>,
@@ -21,6 +23,9 @@ impl Settings for MarkdownPreviewSettings {
         };
         Self {
             open_markdown_files_in_preview: content.open_markdown_files_in_preview.unwrap_or(false),
+            open_markdown_files_side_by_side: content
+                .open_markdown_files_side_by_side
+                .unwrap_or(false),
             max_width,
         }
     }

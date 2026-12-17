@@ -155,7 +155,9 @@ impl MarkdownPreviewView {
                 {
                     return;
                 }
-                if !MarkdownPreviewSettings::get_global(cx).open_markdown_files_in_preview
+                let settings = MarkdownPreviewSettings::get_global(cx);
+                let side_by_side = settings.open_markdown_files_side_by_side;
+                if !(side_by_side || settings.open_markdown_files_in_preview)
                     || workspace.is_restoring()
                 {
                     return;
@@ -169,6 +171,10 @@ impl MarkdownPreviewView {
                 let Some(pane) = workspace.pane_for_item_id(item.item_id()) else {
                     return;
                 };
+                if side_by_side {
+                    Self::open_preview_to_the_side_of_pane(workspace, editor, pane, window, cx);
+                    return;
+                }
                 let replaces_editor = !item.is_dirty(cx);
                 let replaces_temporary_editor =
                     replaces_editor && pane.read(cx).is_active_preview_item(item.item_id());
@@ -4870,6 +4876,37 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn opens_markdown_files_side_by_side_when_enabled(cx: &mut TestAppContext) {
+        let (project, workspace, multi_workspace) =
+            markdown_workspace(cx, json!({"README.md": "# Readme\n"}), false).await;
+        cx.update(|cx| set_side_by_side_enabled(cx, true));
+
+        let editor =
+            open_project_file(cx, &project, &multi_workspace, "README.md", None, true).await;
+        cx.update(|cx| {
+            let workspace = workspace.read(cx);
+            let source_pane = workspace
+                .pane_for(editor.as_ref())
+                .expect("the source should stay open");
+            assert_eq!(workspace.active_pane(), &source_pane);
+            let previews = workspace
+                .panes()
+                .iter()
+                .filter(|pane| **pane != source_pane)
+                .flat_map(|pane| pane.read(cx).items_of_type::<MarkdownPreviewView>())
+                .collect::<Vec<_>>();
+            assert_eq!(previews.len(), 1, "one preview should open beside the source");
+            assert_eq!(
+                source_pane
+                    .read(cx)
+                    .items_of_type::<MarkdownPreviewView>()
+                    .count(),
+                0
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn first_markdown_file_opens_in_preview_before_language_load(cx: &mut TestAppContext) {
         let (project, workspace, multi_workspace) =
             markdown_workspace(cx, json!({ "note.md": "# Note\n" }), true).await;
@@ -5409,6 +5446,17 @@ mod tests {
                 .iter()
                 .all(|pane| pane.read(cx).index_for_item(editor).is_none())
         );
+    }
+
+    fn set_side_by_side_enabled(cx: &mut App, enabled: bool) {
+        settings::SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .markdown_preview
+                    .get_or_insert_default()
+                    .open_markdown_files_side_by_side = Some(enabled);
+            });
+        });
     }
 
     fn set_auto_preview_enabled(cx: &mut App, enabled: bool) {

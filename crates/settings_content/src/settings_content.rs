@@ -1539,6 +1539,11 @@ pub struct MarkdownPreviewSettingsContent {
     ///
     /// Default: false
     pub open_markdown_files_in_preview: Option<bool>,
+    /// Whether to open Markdown files with the source on the left and a live
+    /// preview beside it. Takes precedence over `open_markdown_files_in_preview`.
+    ///
+    /// Default: true
+    pub open_markdown_files_side_by_side: Option<bool>,
     /// Whether to limit the width of the rendered markdown content. When
     /// enabled, content is constrained to `max_width` and centered
     /// horizontally within the preview pane, for optimal readability.
