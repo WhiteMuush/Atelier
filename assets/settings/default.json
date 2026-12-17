@@ -1759,7 +1759,11 @@
   // Whether to disable all AI features in Atelier.
   //
   // Default: false
-  "disable_ai": true,
+  //
+  // Atelier keeps AI available but silent: nothing is sent until you
+  // configure an agent or a model provider yourself. This setting saturates:
+  // once true at any level, no other level can turn AI back on.
+  "disable_ai": false,
   // Automatically update Atelier. This setting may be ignored on Linux if
   // installed through a package manager.
   "auto_update": true,

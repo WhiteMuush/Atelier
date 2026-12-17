@@ -18,8 +18,8 @@
     "metrics": false
   },
 
-  // AI is off by default in Atelier. This setup turns it on for Claude Code
-  // in the Agent panel: your code is then sent to Anthropic when you use it.
+  // AI stays silent until an agent is configured. With Claude Code in the
+  // Agent panel, your code is sent to Anthropic when you use it.
   "disable_ai": false,
   "agent_servers": {
     "claude-acp": {

@@ -134,7 +134,7 @@ blocks anything missed, and a test proves the result.
 |---|---|
 | Extension catalogue | contacted only when the Extensions page is opened or an extension is installed |
 | Language server downloads | downloaded from GitHub or npm when a language is first used; a setting turns this off |
-| AI agent panel (Claude Code and others) | off by default; works only after the user configures a provider, knowing their code then goes to that provider |
+| AI agent panel (Claude Code and others) | silent by default: nothing is sent until the user configures an agent or provider, knowing their code then goes to that provider. `disable_ai` stays false by default because it saturates: a true default could never be turned off |
 | DevOps tools | git, kubectl, glab, gh, terraform talk to the user's own servers, when the user acts |
 
 **Central guard.** The editor's HTTP client (`crates/reqwest_client`, the
