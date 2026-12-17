@@ -1,6 +1,6 @@
 use gpui::{
     Action, App, ClickEvent, Context, Entity, FocusHandle, IntoElement, Render, SharedString,
-    WeakEntity, Window,
+    Window,
 };
 use ui::{ButtonLike, Divider, DividerColor, Indicator, prelude::*};
 use workspace::{
@@ -8,14 +8,10 @@ use workspace::{
     dock::{Dock, Panel},
 };
 
-use crate::{
-    DashboardPanel, OpenTool,
-    state::{DevOpsState, Tool},
-};
+use crate::{DashboardPanel, state::DevOpsState};
 
-/// Replaces Zed's icon-only dock buttons with one labeled entry per panel and DevOps tool.
+/// Replaces Zed's icon-only dock buttons with one labeled entry per panel.
 pub struct NavBar {
-    workspace: WeakEntity<Workspace>,
     docks: [Entity<Dock>; 3],
     pub(crate) state: Entity<DevOpsState>,
 }
@@ -31,12 +27,7 @@ struct Entry {
 }
 
 impl NavBar {
-    pub fn new(
-        workspace: &Workspace,
-        workspace_handle: WeakEntity<Workspace>,
-        state: Entity<DevOpsState>,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(workspace: &Workspace, state: Entity<DevOpsState>, cx: &mut Context<Self>) -> Self {
         let docks = [
             workspace.left_dock().clone(),
             workspace.bottom_dock().clone(),
@@ -46,27 +37,7 @@ impl NavBar {
             cx.observe(dock, |_, _, cx| cx.notify()).detach();
         }
         cx.observe(&state, |_, _, cx| cx.notify()).detach();
-        Self {
-            workspace: workspace_handle,
-            docks,
-            state,
-        }
-    }
-
-    fn dashboard_is_visible(&self, cx: &App) -> bool {
-        let Some(workspace) = self.workspace.upgrade() else {
-            return false;
-        };
-        let Some(panel) = workspace.read(cx).panel::<DashboardPanel>(cx) else {
-            return false;
-        };
-        self.docks.iter().any(|dock| {
-            let dock = dock.read(cx);
-            dock.is_open()
-                && dock
-                    .visible_panel()
-                    .is_some_and(|visible| visible.panel_id() == panel.entity_id())
-        })
+        Self { docks, state }
     }
 
     fn panel_entries(&self, window: &Window, cx: &App) -> Vec<Entry> {
@@ -103,30 +74,6 @@ impl NavBar {
             }
         }
         entries
-    }
-
-    fn tool_entries(&self, window: &Window, cx: &App) -> Vec<Entry> {
-        let state = self.state.read(cx);
-        let visible_tool = self
-            .dashboard_is_visible(cx)
-            .then(|| state.visible_tool())
-            .flatten();
-        let focus_handle = self.docks[2].read(cx).panel_button_focus_handle(window, cx);
-        Tool::ALL
-            .into_iter()
-            .filter_map(|tool| {
-                let summary = state.summary(tool)?;
-                Some(Entry {
-                    id: format!("atelier-tool-{}", tool.label()).into(),
-                    icon: tool.icon(),
-                    label: tool.label().into(),
-                    active: visible_tool == Some(tool),
-                    action: Box::new(OpenTool { tool }),
-                    focus_handle: focus_handle.clone(),
-                    status: Some((summary.health.color(), summary.count)),
-                })
-            })
-            .collect()
     }
 }
 
@@ -175,15 +122,9 @@ fn render_entry(entry: Entry, cx: &App) -> impl IntoElement {
 impl Render for NavBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let panels = self.panel_entries(window, cx);
-        let tools = self.tool_entries(window, cx);
-        let has_tools = !tools.is_empty();
         h_flex()
             .gap_0p5()
             .children(panels.into_iter().map(|entry| render_entry(entry, cx)))
-            .when(has_tools, |this| {
-                this.child(Divider::vertical().color(DividerColor::Border))
-            })
-            .children(tools.into_iter().map(|entry| render_entry(entry, cx)))
             .child(Divider::vertical().color(DividerColor::Border))
     }
 }

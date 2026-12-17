@@ -1,3 +1,5 @@
+mod launcher;
+mod motion;
 mod nav_bar;
 mod probes;
 mod state;
@@ -19,6 +21,7 @@ use workspace::{
     dock::{DockPosition, Panel, PanelEvent},
 };
 
+pub use launcher::Launcher;
 pub use nav_bar::NavBar;
 pub use state::{DevOpsState, Tool};
 
@@ -29,6 +32,8 @@ actions!(
         ToggleFocus,
         /// Reloads the state of every DevOps tool.
         Refresh,
+        /// Opens or closes the round launcher of DevOps tools.
+        ToggleLauncher,
     ]
 );
 
@@ -46,15 +51,22 @@ pub fn init(cx: &mut App) {
             workspace.toggle_panel_focus::<DashboardPanel>(window, cx);
         });
         workspace.register_action(open_tool);
+        workspace.register_action(|workspace, _: &ToggleLauncher, _, cx| {
+            if let Some(launcher) = workspace.status_bar().read(cx).item_of_type::<Launcher>() {
+                launcher.update(cx, |launcher, cx| launcher.toggle(cx));
+            }
+        });
 
         let Some(window) = window else {
             return;
         };
         let workspace_handle = cx.weak_entity();
         let state = cx.new(|cx| DevOpsState::new(workspace_handle.clone(), cx));
-        let nav_bar = cx.new(|cx| NavBar::new(workspace, workspace_handle, state, cx));
+        let launcher = cx.new(|cx| Launcher::new(state.clone(), cx));
+        let nav_bar = cx.new(|cx| NavBar::new(workspace, state, cx));
         workspace.status_bar().update(cx, |status_bar, cx| {
             status_bar.add_left_item(nav_bar, window, cx);
+            status_bar.add_right_item(launcher, window, cx);
         });
     })
     .detach();

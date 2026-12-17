@@ -6318,6 +6318,7 @@ mod tests {
                 "agents_sidebar",
                 "app_menu",
                 "assistant",
+                "atelier_dashboard",
                 "assistant2",
                 "auto_update",
                 "branch_picker",
