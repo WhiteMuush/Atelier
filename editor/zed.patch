@@ -1,0 +1,123 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index b45e357..6f3e463 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -14,6 +14,7 @@ members = [
+     "crates/ai_onboarding",
+     "crates/anthropic",
+     "crates/askpass",
++    "crates/atelier_dashboard",
+     "crates/assets",
+     "crates/audio",
+     "crates/auto_update",
+@@ -283,6 +284,7 @@ agent_ui = { path = "crates/agent_ui" }
+ ai_onboarding = { path = "crates/ai_onboarding" }
+ anthropic = { path = "crates/anthropic" }
+ askpass = { path = "crates/askpass" }
++atelier_dashboard = { path = "crates/atelier_dashboard" }
+ assets = { path = "crates/assets" }
+ audio = { path = "crates/audio" }
+ auto_update = { path = "crates/auto_update" }
+diff --git a/crates/workspace/src/dock.rs b/crates/workspace/src/dock.rs
+index aba52db..47a9e97 100644
+--- a/crates/workspace/src/dock.rs
++++ b/crates/workspace/src/dock.rs
+@@ -915,6 +915,10 @@ impl Dock {
+         }
+     }
+ 
++    pub fn panels(&self) -> impl Iterator<Item = &Arc<dyn PanelHandle>> {
++        self.panel_entries.iter().map(|entry| &entry.panel)
++    }
++
+     pub fn panels_len(&self) -> usize {
+         self.panel_entries.len()
+     }
+@@ -975,7 +979,7 @@ impl Dock {
+ 
+     /// Panel buttons focus this before dispatching their action. A zoomed panel isn't rendered
+     /// inside its dock, so the dock's own handle would be outside the frame and the action dropped.
+-    pub(crate) fn panel_button_focus_handle(&self, window: &Window, cx: &App) -> FocusHandle {
++    pub fn panel_button_focus_handle(&self, window: &Window, cx: &App) -> FocusHandle {
+         self.zoomed_panel(window, cx)
+             .map(|panel| panel.panel_focus_handle(cx))
+             .unwrap_or_else(|| self.focus_handle.clone())
+diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
+index 36dadd8..2584510 100644
+--- a/crates/workspace/src/workspace.rs
++++ b/crates/workspace/src/workspace.rs
+@@ -48,7 +48,7 @@ use client::{
+     proto::{self, ErrorCode, PanelId, PeerId},
+ };
+ use collections::{HashMap, HashSet, TypeIdHashMap, hash_map};
+-use dock::{Dock, DockPosition, PanelButtons, PanelHandle, RESIZE_HANDLE_SIZE};
++use dock::{Dock, DockPosition, PanelHandle, RESIZE_HANDLE_SIZE};
+ use fs::Fs;
+ use futures::{
+     Future, FutureExt, StreamExt,
+@@ -2107,19 +2107,12 @@ impl Workspace {
+         let left_dock = Dock::new(DockPosition::Left, modal_layer.clone(), window, cx);
+         let bottom_dock = Dock::new(DockPosition::Bottom, modal_layer.clone(), window, cx);
+         let right_dock = Dock::new(DockPosition::Right, modal_layer.clone(), window, cx);
+-        let left_dock_buttons = cx.new(|cx| PanelButtons::new(left_dock.clone(), cx));
+-        let bottom_dock_buttons = cx.new(|cx| PanelButtons::new(bottom_dock.clone(), cx));
+-        let right_dock_buttons = cx.new(|cx| PanelButtons::new(right_dock.clone(), cx));
+         let multi_workspace = window
+             .root::<MultiWorkspace>()
+             .flatten()
+             .map(|mw| mw.downgrade());
+         let status_bar = cx.new(|cx| {
+-            let mut status_bar = StatusBar::new(&center_pane, multi_workspace.clone(), window, cx);
+-            status_bar.add_left_item(left_dock_buttons, window, cx);
+-            status_bar.add_right_item(right_dock_buttons, window, cx);
+-            status_bar.add_right_item(bottom_dock_buttons, window, cx);
+-            status_bar
++            StatusBar::new(&center_pane, multi_workspace.clone(), window, cx)
+         });
+ 
+         let session_id = app_state.session.read(cx).id().to_owned();
+diff --git a/crates/zed/Cargo.toml b/crates/zed/Cargo.toml
+index 6fde0f2..769b1e6 100644
+--- a/crates/zed/Cargo.toml
++++ b/crates/zed/Cargo.toml
+@@ -73,6 +73,7 @@ agent_skills.workspace = true
+ agent_ui = { workspace = true, features = ["audio"] }
+ anyhow.workspace = true
+ askpass.workspace = true
++atelier_dashboard.workspace = true
+ assets.workspace = true
+ audio.workspace = true
+ auto_update.workspace = true
+diff --git a/crates/zed/src/main.rs b/crates/zed/src/main.rs
+index ce8a8e2..2b4e530 100644
+--- a/crates/zed/src/main.rs
++++ b/crates/zed/src/main.rs
+@@ -579,6 +579,7 @@ fn main() {
+         zed::move_to_applications::init(cx);
+         project::Project::init(&client, cx);
+         debugger_ui::init(cx);
++        atelier_dashboard::init(cx);
+         debugger_tools::init(cx);
+         client::init(&client, cx);
+         feature_flags::FeatureFlagStore::init(cx);
+diff --git a/crates/zed/src/zed.rs b/crates/zed/src/zed.rs
+index dac6e75..287031e 100644
+--- a/crates/zed/src/zed.rs
++++ b/crates/zed/src/zed.rs
+@@ -779,6 +779,8 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
+         let git_panel = GitPanel::load(workspace_handle.clone(), cx.clone());
+         let channels_panel =
+             collab_ui::collab_panel::CollabPanel::load(workspace_handle.clone(), cx.clone());
++        let dashboard_panel =
++            atelier_dashboard::DashboardPanel::load(workspace_handle.clone(), cx.clone());
+         let debug_panel = DebugPanel::load(workspace_handle.clone(), cx);
+ 
+         async fn add_panel_when_ready(
+@@ -803,6 +805,7 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
+             add_panel_when_ready(git_panel, workspace_handle.clone(), cx.clone()),
+             add_panel_when_ready(channels_panel, workspace_handle.clone(), cx.clone()),
+             add_panel_when_ready(debug_panel, workspace_handle.clone(), cx.clone()),
++            add_panel_when_ready(dashboard_panel, workspace_handle.clone(), cx.clone()),
+             initialize_agent_panel(workspace_handle.clone(), cx.clone()).map(|r| r.log_err()),
+         );
+ 
