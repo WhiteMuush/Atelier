@@ -1305,6 +1305,7 @@ name = "atelier_dashboard"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "editor",
  "futures 0.3.34",
  "gpui",
  "project",
@@ -1313,6 +1314,7 @@ dependencies = [
  "serde_json",
  "smol",
  "task",
+ "text",
  "ui",
  "util",
  "which",

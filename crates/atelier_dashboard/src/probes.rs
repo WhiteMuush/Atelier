@@ -152,6 +152,16 @@ pub async fn run(
     program: &str,
     args: &[impl AsRef<OsStr>],
 ) -> Result<String> {
+    run_with_timeout(executor, cwd, program, args, COMMAND_TIMEOUT).await
+}
+
+pub async fn run_with_timeout(
+    executor: &BackgroundExecutor,
+    cwd: &Path,
+    program: &str,
+    args: &[impl AsRef<OsStr>],
+    timeout: Duration,
+) -> Result<String> {
     let mut command = util::command::new_command(program);
     command
         .args(args)
@@ -169,7 +179,7 @@ pub async fn run(
                 .with_context(|| format!("failed to run {program}"))
         },
         async {
-            executor.timer(COMMAND_TIMEOUT).await;
+            executor.timer(timeout).await;
             Err(anyhow!("{program} timed out"))
         },
     )

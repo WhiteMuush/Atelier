@@ -2,14 +2,17 @@ mod launcher;
 mod motion;
 mod nav_bar;
 mod probes;
+mod security;
 mod state;
 
+use editor::Editor;
 use gpui::{
     Action, Anchor, AnyElement, App, AsyncWindowContext, ClickEvent, Context, Entity, EventEmitter,
     FocusHandle, Focusable, Pixels, Render, SharedString, Task, WeakEntity, Window, actions, px,
 };
 use probes::{CiRun, Container, Probe, RunState, Snapshot, shell_quote};
 use schemars::JsonSchema;
+use security::Severity;
 use serde::Deserialize;
 use task::{HideStrategy, RevealStrategy, RevealTarget, Shell, SpawnInTerminal, TaskId};
 use ui::{
@@ -17,7 +20,7 @@ use ui::{
 };
 use util::ResultExt as _;
 use workspace::{
-    Workspace,
+    OpenOptions, Workspace,
     dock::{DockPosition, Panel, PanelEvent},
 };
 
@@ -328,6 +331,7 @@ impl DashboardPanel {
             Tool::Kubernetes => self.render_kubernetes(&snapshot.kubernetes, cx),
             Tool::Helm => self.render_helm(&snapshot.helm, cx),
             Tool::Terraform => self.render_terraform(&snapshot.terraform, cx),
+            Tool::Security => self.render_security(cx),
         }
     }
 
@@ -680,6 +684,94 @@ impl DashboardPanel {
                 .collect(),
         };
         (header_actions, rows)
+    }
+
+    fn render_security(&self, cx: &mut Context<Self>) -> (Vec<AnyElement>, Vec<AnyElement>) {
+        let (scanning, scan) = {
+            let state = self.state.read(cx);
+            (state.scanning, state.security.clone())
+        };
+        let header_actions = vec![
+            IconButton::new("atelier-security-scan", IconName::PlayFilled)
+                .icon_size(IconSize::Small)
+                .icon_color(Color::Muted)
+                .disabled(scanning)
+                .tooltip(Tooltip::text("Scan with trivy"))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.state.update(cx, |state, cx| state.scan(cx));
+                }))
+                .into_any_element(),
+        ];
+        let rows = match (scanning, scan) {
+            (true, _) => vec![message(
+                "Scanning dependencies, secrets and configuration…".into(),
+            )],
+            (false, None) => vec![message(
+                "Not scanned yet. Your code stays here: trivy only downloads its vulnerability database."
+                    .into(),
+            )],
+            (false, Some(Err(error))) => vec![message(error)],
+            (false, Some(Ok(findings))) if findings.is_empty() => {
+                vec![message("No vulnerability, secret or misconfiguration".into())]
+            }
+            (false, Some(Ok(findings))) => findings
+                .into_iter()
+                .enumerate()
+                .map(|(index, finding)| {
+                    let color = match finding.severity {
+                        Severity::Critical | Severity::High => Color::Error,
+                        Severity::Medium => Color::Warning,
+                        Severity::Low | Severity::Unknown => Color::Muted,
+                    };
+                    let location = match finding.line {
+                        Some(line) => format!("{}:{line}", finding.target),
+                        None => finding.target.to_string(),
+                    };
+                    let target = finding.target.clone();
+                    let line = finding.line;
+                    row(
+                        format!("atelier-security-{index}"),
+                        Some(color),
+                        finding.title,
+                        format!("{location} · {}", finding.id),
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.open_finding(target.clone(), line, window, cx);
+                    }))
+                    .into_any_element()
+                })
+                .collect(),
+        };
+        (header_actions, rows)
+    }
+
+    fn open_finding(
+        &mut self,
+        target: SharedString,
+        line: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.state.read(cx).root(cx) else {
+            return;
+        };
+        let path = root.join(target.as_ref());
+        let Ok(open) = self.workspace.update(cx, |workspace, cx| {
+            workspace.open_abs_path(path, OpenOptions::default(), window, cx)
+        }) else {
+            return;
+        };
+        cx.spawn_in(window, async move |_, cx| {
+            let item = open.await?;
+            if let (Some(line), Some(editor)) = (line, item.downcast::<Editor>()) {
+                editor.update_in(cx, |editor, window, cx| {
+                    let point = text::Point::new(line.saturating_sub(1), 0);
+                    editor.go_to_singleton_buffer_point(point, window, cx);
+                })?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     fn render_terraform(

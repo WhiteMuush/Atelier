@@ -7,7 +7,10 @@ use ui::{Color, IconName};
 use util::ResultExt as _;
 use workspace::Workspace;
 
-use crate::probes::{self, RunState, Snapshot};
+use crate::{
+    probes::{self, RunState, Snapshot},
+    security::{self, Finding, Severity},
+};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -20,15 +23,17 @@ pub enum Tool {
     Kubernetes,
     Helm,
     Terraform,
+    Security,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 5] = [
+    pub const ALL: [Tool; 6] = [
         Tool::Ci,
         Tool::Docker,
         Tool::Kubernetes,
         Tool::Helm,
         Tool::Terraform,
+        Tool::Security,
     ];
 
     pub fn label(self) -> &'static str {
@@ -38,6 +43,7 @@ impl Tool {
             Tool::Kubernetes => "Kubernetes",
             Tool::Helm => "Helm",
             Tool::Terraform => "Terraform",
+            Tool::Security => "Security",
         }
     }
 
@@ -48,6 +54,7 @@ impl Tool {
             Tool::Kubernetes => IconName::Server,
             Tool::Helm => IconName::Blocks,
             Tool::Terraform => IconName::FileCode,
+            Tool::Security => IconName::Lock,
         }
     }
 }
@@ -160,7 +167,38 @@ pub fn summary(snapshot: &Snapshot, tool: Tool) -> Option<ToolSummary> {
                 Health::Warning
             })),
         },
+        Tool::Security => None,
     }
+}
+
+/// `None` hides the tool when trivy is missing. Before the first scan the entry stays neutral.
+pub fn security_summary(
+    installed: bool,
+    scan: Option<&Result<Vec<Finding>, SharedString>>,
+) -> Option<ToolSummary> {
+    if !installed {
+        return None;
+    }
+    let findings = match scan {
+        None => return Some(ToolSummary::new(Health::Success)),
+        Some(Err(_)) => return Some(ToolSummary::new(Health::Error)),
+        Some(Ok(findings)) => findings,
+    };
+    let serious = findings
+        .iter()
+        .filter(|finding| finding.severity >= Severity::High)
+        .count();
+    let (health, count) = if serious > 0 {
+        (Health::Error, serious)
+    } else if findings.is_empty() {
+        (Health::Success, 0)
+    } else {
+        (Health::Warning, findings.len())
+    };
+    Some(ToolSummary {
+        health,
+        count: (count > 0).then(|| count.to_string().into()),
+    })
 }
 
 /// Shared by the navigation bar and the DevOps panel of one workspace.
@@ -169,6 +207,10 @@ pub struct DevOpsState {
     pub snapshot: Option<Arc<Snapshot>>,
     pub refreshing: bool,
     pub active_tool: Tool,
+    trivy_installed: bool,
+    pub security: Option<Result<Vec<Finding>, SharedString>>,
+    pub scanning: bool,
+    scan_task: Task<()>,
     refresh_task: Task<()>,
     _poll_task: Task<()>,
 }
@@ -190,6 +232,10 @@ impl DevOpsState {
             snapshot: None,
             refreshing: false,
             active_tool: Tool::default(),
+            trivy_installed: which::which("trivy").is_ok(),
+            security: None,
+            scanning: false,
+            scan_task: Task::ready(()),
             refresh_task: Task::ready(()),
             _poll_task: poll_task,
         }
@@ -209,7 +255,32 @@ impl DevOpsState {
     }
 
     pub fn summary(&self, tool: Tool) -> Option<ToolSummary> {
+        if tool == Tool::Security {
+            return security_summary(self.trivy_installed, self.security.as_ref());
+        }
         summary(self.snapshot.as_ref()?, tool)
+    }
+
+    /// Runs only when asked: trivy downloads its vulnerability database from the internet.
+    pub fn scan(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.root(cx) else {
+            return;
+        };
+        let executor = cx.background_executor().clone();
+        self.scanning = true;
+        cx.notify();
+        self.scan_task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { security::scan(&executor, &root).await })
+                .await
+                .map_err(|error| SharedString::from(format!("{error:#}")));
+            this.update(cx, |this, cx| {
+                this.security = Some(result);
+                this.scanning = false;
+                cx.notify();
+            })
+            .log_err();
+        });
     }
 
     /// The active tool, or the first relevant one when the active tool does not apply.
@@ -247,6 +318,50 @@ impl DevOpsState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn finding(severity: Severity) -> Finding {
+        Finding {
+            severity,
+            kind: security::Kind::Secret,
+            id: "id".into(),
+            title: "title".into(),
+            target: ".env".into(),
+            line: Some(1),
+        }
+    }
+
+    #[test]
+    fn security_summary_counts_serious_findings_first() {
+        assert_eq!(security_summary(false, None), None);
+        assert_eq!(
+            security_summary(true, None),
+            Some(ToolSummary::new(Health::Success))
+        );
+        let findings = Ok(vec![
+            finding(Severity::Critical),
+            finding(Severity::High),
+            finding(Severity::Low),
+        ]);
+        assert_eq!(
+            security_summary(true, Some(&findings)),
+            Some(ToolSummary {
+                health: Health::Error,
+                count: Some("2".into()),
+            })
+        );
+        let minor = Ok(vec![finding(Severity::Medium)]);
+        assert_eq!(
+            security_summary(true, Some(&minor)),
+            Some(ToolSummary {
+                health: Health::Warning,
+                count: Some("1".into()),
+            })
+        );
+        assert_eq!(
+            security_summary(true, Some(&Ok(Vec::new()))),
+            Some(ToolSummary::new(Health::Success))
+        );
+    }
     use crate::probes::{Container, Docker, Terraform};
 
     fn container(name: &str, state: &str) -> Container {
