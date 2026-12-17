@@ -1312,6 +1312,7 @@ dependencies = [
  "schemars 1.0.4",
  "serde",
  "serde_json",
+ "settings",
  "smol",
  "task",
  "text",
@@ -1319,6 +1320,7 @@ dependencies = [
  "util",
  "which",
  "workspace",
+ "zed_actions",
 ]
 
 [[package]]

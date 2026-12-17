@@ -3,9 +3,11 @@
 use std::time::Duration;
 
 use gpui::{
-    Anchor, Animation, AnimationExt as _, AnyElement, App, ClickEvent, Context, Entity,
+    Action, Anchor, Animation, AnimationExt as _, AnyElement, App, ClickEvent, Context, Entity,
     IntoElement, Render, Task, Window, anchored, deferred, point, px,
 };
+use project::DisableAiSettings;
+use settings::Settings as _;
 use ui::{ButtonLike, Indicator, prelude::*};
 use util::ResultExt as _;
 use workspace::{ItemHandle, StatusItemView};
@@ -32,10 +34,14 @@ pub struct Launcher {
 }
 
 struct Item {
-    tool: crate::Tool,
-    health: Health,
+    id: SharedString,
+    icon: IconName,
+    label: SharedString,
+    /// `None` for entries without a state, such as the AI agents.
+    health: Option<Health>,
     count: Option<SharedString>,
     active: bool,
+    action: Box<dyn Action>,
 }
 
 impl Launcher {
@@ -87,18 +93,33 @@ impl Launcher {
     fn items(&self, cx: &App) -> Vec<Item> {
         let state = self.state.read(cx);
         let visible = state.visible_tool();
-        crate::Tool::ALL
+        let mut items: Vec<Item> = crate::Tool::ALL
             .into_iter()
             .filter_map(|tool| {
                 let summary = state.summary(tool)?;
                 Some(Item {
-                    tool,
-                    health: summary.health,
+                    id: tool.label().into(),
+                    icon: tool.icon(),
+                    label: tool.label().into(),
+                    health: Some(summary.health),
                     count: summary.count,
                     active: visible == Some(tool),
+                    action: Box::new(OpenTool { tool }),
                 })
             })
-            .collect()
+            .collect();
+        if !DisableAiSettings::get_global(cx).disable_ai {
+            items.push(Item {
+                id: "agents".into(),
+                icon: IconName::Sparkle,
+                label: "Agents".into(),
+                health: None,
+                count: None,
+                active: false,
+                action: Box::new(zed_actions::assistant::ToggleFocus),
+            });
+        }
+        items
     }
 
     fn render_button(&self, alerts: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -172,33 +193,32 @@ impl Launcher {
         let generation = self.generation;
 
         let chips = items.into_iter().enumerate().map(|(index, item)| {
-            let tool = item.tool;
+            let action = item.action;
             let color = if item.active {
                 Color::Default
             } else {
                 Color::Muted
             };
-            let chip = ButtonLike::new(SharedString::from(format!(
-                "atelier-launcher-{}",
-                tool.label()
-            )))
-            .child(
-                h_flex()
-                    .h(px(40.))
-                    .px_3()
-                    .gap_2()
-                    .child(Indicator::dot().color(item.health.color()))
-                    .child(Icon::new(tool.icon()).size(IconSize::Small).color(color))
-                    .child(Label::new(tool.label()).color(color))
-                    .when_some(item.count, |this, count| {
-                        this.child(Label::new(count).color(Color::Muted))
-                    }),
-            )
-            .toggle_state(item.active)
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                window.dispatch_action(Box::new(OpenTool { tool }), cx);
-                this.close(cx);
-            }));
+            let chip = ButtonLike::new(SharedString::from(format!("atelier-launcher-{}", item.id)))
+                .child(
+                    h_flex()
+                        .h(px(40.))
+                        .px_3()
+                        .gap_2()
+                        .when_some(item.health, |this, health| {
+                            this.child(Indicator::dot().color(health.color()))
+                        })
+                        .child(Icon::new(item.icon).size(IconSize::Small).color(color))
+                        .child(Label::new(item.label).color(color))
+                        .when_some(item.count, |this, count| {
+                            this.child(Label::new(count).color(Color::Muted))
+                        }),
+                )
+                .toggle_state(item.active)
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    window.dispatch_action(action.boxed_clone(), cx);
+                    this.close(cx);
+                }));
             let start = index as f32 * ITEM_STAGGER_MS;
             let chip = div().relative().rounded_lg().child(chip);
             if still {
@@ -249,7 +269,7 @@ impl Render for Launcher {
         let items = self.items(cx);
         let alerts = items
             .iter()
-            .filter(|item| item.health != Health::Success)
+            .filter(|item| item.health.is_some_and(|health| health != Health::Success))
             .count();
         let viewport = window.viewport_size();
         let center = viewport.width / 2.;
