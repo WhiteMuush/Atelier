@@ -5766,7 +5766,7 @@ mod tests {
                         url_elicitation_id.clone(),
                         "https://auth.example.com/device",
                     ),
-                    "Authorize Zed in your browser",
+                    "Authorize Atelier in your browser",
                 ),
                 acp::CompleteElicitationNotification::new(url_elicitation_id),
                 cx,
@@ -7665,7 +7665,7 @@ exec cat >/dev/null
                         }
                         _ => None,
                     })
-                    .expect("Zed's initialize request is logged");
+                    .expect("Atelier's initialize request is logged");
                 for capability in ["subagents", "plan"] {
                     assert_eq!(initialize["clientCapabilities"][capability], serde_json::json!({}));
                 }
@@ -10875,7 +10875,7 @@ fn handle_session_notification(
     ) && !ctx.accepts_subagent_updates
     {
         log::warn!(
-            "Ignoring a subagents update for {session_id:?}: Zed did not advertise the subagents capability"
+            "Ignoring a subagents update for {session_id:?}: Atelier did not advertise the subagents capability"
         );
         return;
     }

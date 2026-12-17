@@ -5651,29 +5651,29 @@ mod tests {
     fn test_copy_code_block_uses_parsed_text(cx: &mut TestAppContext) {
         for (source, expected) in [
             (
-                "> ```bash\n> echo \"Zed is awesome!\"\n> ```",
-                "echo \"Zed is awesome!\"\n",
+                "> ```bash\n> echo \"Atelier is awesome!\"\n> ```",
+                "echo \"Atelier is awesome!\"\n",
             ),
             (
-                "> Level 1\n> > Level 2\n> > ```bash\n> > echo \"Zed is awesome!\"\n> > ```",
-                "echo \"Zed is awesome!\"\n",
+                "> Level 1\n> > Level 2\n> > ```bash\n> > echo \"Atelier is awesome!\"\n> > ```",
+                "echo \"Atelier is awesome!\"\n",
             ),
             (
-                "> [!NOTE]\n> This is a note containing code:\n> ```bash\n> echo \"Zed is awesome!\"\n> ```",
-                "echo \"Zed is awesome!\"\n",
+                "> [!NOTE]\n> This is a note containing code:\n> ```bash\n> echo \"Atelier is awesome!\"\n> ```",
+                "echo \"Atelier is awesome!\"\n",
             ),
             (
-                "> * Indentation plus quote:\n>   ```bash\n>   echo \"Zed is awesome!\"\n>   ```",
-                "echo \"Zed is awesome!\"\n",
+                "> * Indentation plus quote:\n>   ```bash\n>   echo \"Atelier is awesome!\"\n>   ```",
+                "echo \"Atelier is awesome!\"\n",
             ),
             (
-                "* Here is a list item:\n  ```bash\n  echo \"Zed is awesome!\"\n  ```",
-                "echo \"Zed is awesome!\"\n",
+                "* Here is a list item:\n  ```bash\n  echo \"Atelier is awesome!\"\n  ```",
+                "echo \"Atelier is awesome!\"\n",
             ),
             ("> ~~~text\n> > comparison\n> ~~~", "> comparison\n"),
             (
-                "> ```bash\n> echo \"Zed is awesome!\"\n",
-                "echo \"Zed is awesome!\"\n",
+                "> ```bash\n> echo \"Atelier is awesome!\"\n",
+                "echo \"Atelier is awesome!\"\n",
             ),
             ("> ```text\n>\n> value\n>\n> ```", "\nvalue\n\n"),
         ] {
@@ -7213,8 +7213,8 @@ mod tests {
             collect_image_alt_text(&events[image_start..], markdown)
         };
 
-        assert_eq!(alt_text("![Zed logo](logo.png)"), Some("Zed logo".into()));
-        assert_eq!(alt_text("![Zed *logo*](logo.png)"), Some("Zed logo".into()));
+        assert_eq!(alt_text("![Atelier logo](logo.png)"), Some("Atelier logo".into()));
+        assert_eq!(alt_text("![Atelier *logo*](logo.png)"), Some("Atelier logo".into()));
         assert_eq!(
             alt_text("![logo](logo.png) trailing text"),
             Some("logo".into())

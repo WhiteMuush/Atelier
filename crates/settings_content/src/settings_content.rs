@@ -386,7 +386,7 @@ pub struct SettingsContent {
 
     /// This base keymap settings adjusts the default keybindings in Zed to be similar
     /// to other common code editors. By default, Zed uses its own keymap, which
-    /// corresponds to the "Zed" setting.
+    /// corresponds to the "Atelier" setting.
     ///
     /// Default: Zed
     pub base_keymap: Option<BaseKeymapContent>,
@@ -718,7 +718,7 @@ pub enum BaseKeymapContent {
 
 impl strum::VariantNames for BaseKeymapContent {
     const VARIANTS: &'static [&'static str] = &[
-        "Zed",
+        "Atelier",
         "VSCode",
         "JetBrains",
         "Sublime Text",

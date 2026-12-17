@@ -336,7 +336,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                 "zed-ruby": {
                     "extension.json": r#"{
                         "id": "zed-ruby",
-                        "name": "Zed Ruby",
+                        "name": "Atelier Ruby",
                         "version": "1.0.0",
                         "grammars": {
                             "ruby": "grammars/ruby.wasm",
@@ -383,7 +383,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                 ExtensionIndexEntry {
                     manifest: Arc::new(ExtensionManifest {
                         id: "zed-ruby".into(),
-                        name: "Zed Ruby".into(),
+                        name: "Atelier Ruby".into(),
                         version: "1.0.0".into(),
                         schema_version: SchemaVersion::ZERO,
                         description: None,
@@ -579,7 +579,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
         json!({
             "extension.json": r#"{
                 "id": "zed-gruvbox",
-                "name": "Zed Gruvbox",
+                "name": "Atelier Gruvbox",
                 "version": "1.0.0",
                 "themes": {
                     "Gruvbox": "themes/gruvbox.json"
@@ -607,7 +607,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
         ExtensionIndexEntry {
             manifest: Arc::new(ExtensionManifest {
                 id: "zed-gruvbox".into(),
-                name: "Zed Gruvbox".into(),
+                name: "Atelier Gruvbox".into(),
                 version: "1.0.0".into(),
                 schema_version: SchemaVersion::ZERO,
                 description: None,
@@ -923,7 +923,7 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
     });
     let user_agent = cx.update(|cx| {
         format!(
-            "Zed/{} ({}; {})",
+            "Atelier/{} ({}; {})",
             AppVersion::global(cx),
             std::env::consts::OS,
             std::env::consts::ARCH

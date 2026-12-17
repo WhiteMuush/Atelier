@@ -136,7 +136,7 @@ mod tests {
             1,
             "Registering the same file again should replace its snippets"
         );
-        assert_eq!(snippets[0].body, "Hello ${1:Zed}");
+        assert_eq!(snippets[0].body, "Hello ${1:Atelier}");
         Ok(())
     }
 

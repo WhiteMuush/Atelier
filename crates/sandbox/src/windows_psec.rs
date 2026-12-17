@@ -191,7 +191,7 @@ fn encode_spec(paths: &PolicyPaths, network: NetworkAccess) -> Result<Vec<u8>> {
             // port. A proxy without a package identity also needs a peer name, which can
             // be anything.
             let url = builder.create_string(&format!("http://127.0.0.1:{port}"));
-            let peer = builder.create_string("Zed");
+            let peer = builder.create_string("Atelier");
             let proxy = builder.start_table();
             builder.push_slot_always(PROXY_INFO_URL, url);
             let proxy = builder.end_table(proxy);
@@ -259,7 +259,7 @@ pub(crate) fn wrap_invocation(
     let launcher = launcher_path()?;
     let launcher = launcher
         .to_str()
-        .ok_or_else(|| anyhow!("Zed CLI path is not valid UTF-8: {}", launcher.display()))?
+        .ok_or_else(|| anyhow!("Atelier CLI path is not valid UTF-8: {}", launcher.display()))?
         .to_string();
     let mut launcher_args = Vec::with_capacity(args.len() + 4);
     launcher_args.push(LAUNCHER_FLAG.to_string());
@@ -288,7 +288,7 @@ fn launcher_path() -> Result<PathBuf> {
     // in the CLI executable.
     let launcher = util::get_zed_cli_path()
         .context("in a development build, run `cargo build -p cli`")
-        .context("could not find the Zed CLI, which starts sandboxed commands")?;
+        .context("could not find the Atelier CLI, which starts sandboxed commands")?;
     Ok(dunce::simplified(&launcher).to_path_buf())
 }
 

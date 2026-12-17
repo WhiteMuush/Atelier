@@ -862,6 +862,16 @@ impl PickerDelegate for CommandPaletteDelegate {
 }
 
 pub fn humanize_action_name(name: &str) -> String {
+    // Atelier: actions keep their `zed::` namespace (keymaps depend on it),
+    // but the palette shows the editor's own name.
+    let renamed;
+    let name = match name.strip_prefix("zed::") {
+        Some(rest) => {
+            renamed = format!("atelier::{rest}");
+            renamed.as_str()
+        }
+        None => name,
+    };
     let chars = name.chars().collect::<Vec<_>>();
     let capacity = name.len() + chars.iter().filter(|c| c.is_uppercase()).count();
     let mut result = String::with_capacity(capacity);
@@ -951,6 +961,10 @@ mod tests {
 
     #[test]
     fn test_humanize_action_name() {
+        assert_eq!(
+            humanize_action_name("zed::OpenSettings"),
+            "atelier: open settings"
+        );
         assert_eq!(
             humanize_action_name("editor::GoToDefinition"),
             "editor: go to definition"

@@ -252,7 +252,7 @@ pub(crate) fn perform_update(
         #[allow(clippy::disallowed_methods, reason = "doesn't run in the main binary")]
         let _child = zed_launch_command(app_dir, launch_arguments)
             .spawn()
-            .context("Failed to launch Zed after update")?;
+            .context("Failed to launch Atelier after update")?;
     }
     log::info!("Update completed successfully");
     Ok(())
@@ -268,9 +268,9 @@ mod test {
     fn test_zed_launch_command_preserves_arguments() {
         let arguments = vec![
             OsString::from("--user-data-dir"),
-            OsString::from(r"C:\Zed Data"),
+            OsString::from(r"C:\Atelier Data"),
         ];
-        let command = zed_launch_command(Path::new(r"C:\Program Files\Zed"), &arguments);
+        let command = zed_launch_command(Path::new(r"C:\Program Files\Atelier"), &arguments);
 
         assert_eq!(
             command.get_program(),

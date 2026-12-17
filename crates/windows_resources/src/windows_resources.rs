@@ -55,10 +55,10 @@ fn resource_path(path: &std::path::Path) -> String {
 pub fn compile(target: Target) -> Result<(), Box<dyn std::error::Error>> {
     let channel = option_env!("RELEASE_CHANNEL").unwrap_or("dev");
     let (icon_filename, product_name) = match channel {
-        "stable" => ("app-icon.ico", "Zed"),
-        "preview" => ("app-icon-preview.ico", "Zed Preview"),
-        "nightly" => ("app-icon-nightly.ico", "Zed Nightly"),
-        _ => ("app-icon-dev.ico", "Zed Dev"),
+        "stable" => ("app-icon.ico", "Atelier"),
+        "preview" => ("app-icon-preview.ico", "Atelier Preview"),
+        "nightly" => ("app-icon-nightly.ico", "Atelier Nightly"),
+        _ => ("app-icon-dev.ico", "Atelier Dev"),
     };
     let icon = resource_path(&std::path::Path::new(ICON_DIR).join(icon_filename));
     let extra_resource = match target {

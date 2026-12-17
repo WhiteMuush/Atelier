@@ -81,7 +81,7 @@ impl Action {
 fn package_urls(app_dir: &Path) -> Result<(Url, Url)> {
     let directory = Url::from_directory_path(app_dir)
         .map_err(|()| anyhow::anyhow!("Invalid install path: {}", app_dir.display()))?;
-    let package = directory.join("appx/Zed.appx")?;
+    let package = directory.join("appx/Atelier.appx")?;
     Ok((directory, package))
 }
 
@@ -91,11 +91,11 @@ mod tests {
 
     #[test]
     fn package_paths_are_relative_to_the_install_root() -> Result<()> {
-        let (directory, package) = package_urls(Path::new(r"C:\Zed Nightly #1"))?;
-        assert_eq!(directory.as_str(), "file:///C:/Zed%20Nightly%20%231/");
+        let (directory, package) = package_urls(Path::new(r"C:\Atelier Nightly #1"))?;
+        assert_eq!(directory.as_str(), "file:///C:/Atelier%20Nightly%20%231/");
         assert_eq!(
             package.as_str(),
-            "file:///C:/Zed%20Nightly%20%231/appx/Zed.appx"
+            "file:///C:/Atelier%20Nightly%20%231/appx/Atelier.appx"
         );
         Ok(())
     }

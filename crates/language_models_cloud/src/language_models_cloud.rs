@@ -97,7 +97,7 @@ impl LlmRequestError {
                     PROVIDER_NAME,
                     Some(StatusCode::UNAUTHORIZED),
                     None,
-                    "Zed rejected the credentials for this request.".to_string(),
+                    "Atelier rejected the credentials for this request.".to_string(),
                     None,
                     ProviderErrorCategory::Authentication,
                 )
@@ -107,7 +107,7 @@ impl LlmRequestError {
                     PROVIDER_NAME,
                     None,
                     None,
-                    "Not signed in to Zed.".to_string(),
+                    "Not signed in to Atelier.".to_string(),
                     None,
                     ProviderErrorCategory::Authentication,
                 )

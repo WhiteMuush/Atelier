@@ -2572,14 +2572,14 @@ mod tests {
             "/future",
             session_capabilities.available_commands(),
             session_capabilities.available_skills(),
-            &AgentId::from("Zed"),
+            &AgentId::from("Atelier"),
         )
         .expect_err("other command kinds are not invoked as slash commands");
     }
 
     #[test]
     fn test_validate_slash_commands_accepts_scope_qualified_skill() {
-        let agent_id = AgentId::from("Zed");
+        let agent_id = AgentId::from("Atelier");
         let make_skill = |name: &str, source: &str| AvailableSkill {
             name: name.into(),
             description: "desc".into(),
