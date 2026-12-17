@@ -1301,6 +1301,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "atelier_dashboard"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures 0.3.34",
+ "gpui",
+ "project",
+ "schemars 1.0.4",
+ "serde",
+ "serde_json",
+ "smol",
+ "task",
+ "ui",
+ "util",
+ "which",
+ "workspace",
+]
+
+[[package]]
 name = "atoi"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -23227,6 +23246,7 @@ dependencies = [
  "ashpd 0.13.5",
  "askpass",
  "assets",
+ "atelier_dashboard",
  "audio",
  "auto_update",
  "auto_update_ui",
