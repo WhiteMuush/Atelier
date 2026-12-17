@@ -7,7 +7,7 @@ ensure_launcher() {
     local dest="${BIN_DIR}/dev"
     if [[ -f "${dest}" ]] && cmp -s "${src}" "${dest}"; then
         out_ok "dev" "${dest} already up to date"
-    elif [[ -e "${dest}" ]] && ! grep -q 'open a project in Zed' "${dest}"; then
+    elif [[ -e "${dest}" ]] && ! grep -qE 'open a project in (Zed|Atelier)' "${dest}"; then
         out_skipping "dev" "${dest} exists and is not ours, left alone"
         return
     else

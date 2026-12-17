@@ -9,12 +9,12 @@ bootstrap_from_archive() {
     local tmp status=0
     tmp="$(mktemp -d)"
     printf 'Downloading Atelier from %s\n' "${ARCHIVE_URL}" >&2
-    if ! curl -fsSL "${ARCHIVE_URL}" | tar -xz -C "${tmp}" --strip-components=1; then
+    if ! curl -fsSL "${ARCHIVE_URL}" | tar -xz -C "${tmp}" --strip-components=1 --wildcards '*/atelier/*'; then
         rm -rf "${tmp}"
         printf 'ERROR: download failed (is the repository public?)\n' >&2
         exit 2
     fi
-    bash "${tmp}/install.sh" "$@" || status=$?
+    bash "${tmp}/atelier/install.sh" "$@" || status=$?
     rm -rf "${tmp}"
     exit "${status}"
 }
@@ -28,14 +28,14 @@ readonly REPO_DIR
 
 # shellcheck source=lib/output.sh
 source "${REPO_DIR}/lib/output.sh"
-# shellcheck source=lib/zed.sh
-source "${REPO_DIR}/lib/zed.sh"
+# shellcheck source=lib/editor.sh
+source "${REPO_DIR}/lib/editor.sh"
 # shellcheck source=lib/tools.sh
 source "${REPO_DIR}/lib/tools.sh"
 # shellcheck source=lib/launcher.sh
 source "${REPO_DIR}/lib/launcher.sh"
 
-ZED_CONFIG_DIR="${ZED_CONFIG_DIR:-${HOME}/.config/zed}"
+ATELIER_CONFIG_DIR="${ATELIER_CONFIG_DIR:-${HOME}/.config/atelier}"
 BIN_DIR="${BIN_DIR:-${HOME}/.local/bin}"
 DRY_RUN=false
 WITH_TOOLS=true
@@ -44,14 +44,14 @@ usage() {
     cat <<EOF
 Usage: bash install.sh [--dry-run] [--no-tools]
 
-Installs Zed, the Atelier settings, the \`dev\` command and the tools its language servers need.
+Checks the Atelier editor, installs the Atelier settings, the \`dev\` command and the tools its language servers need.
 Safe to run again: what is already in place is left alone.
 
   --dry-run   show what would change, change nothing
   --no-tools  skip the Homebrew tools (go, gopls, golangci-lint, ansible, ansible-lint, shellcheck)
   -h, --help  this help
 
-Environment: ZED_CONFIG_DIR (default ~/.config/zed), BIN_DIR (default ~/.local/bin), NO_COLOR.
+Environment: ATELIER_CONFIG_DIR (default ~/.config/atelier), BIN_DIR (default ~/.local/bin), NO_COLOR.
 EOF
 }
 
@@ -86,14 +86,14 @@ ensure_tools_if_wanted() {
 
 next_steps() {
     [[ "${RECAP_FAILED}" -eq 0 ]] || return 0
-    printf '\nOpen a project with: dev <folder>. Zed installs the extensions on its first start.\n'
+    printf '\nOpen a project with: dev <folder>. Atelier installs the extensions on its first start.\n'
 }
 
 main() {
     parse_args "$@"
     setup_colors
     check_platform
-    ensure_zed
+    ensure_editor
     ensure_settings
     ensure_launcher
     ensure_tools_if_wanted
