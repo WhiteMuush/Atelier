@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# dev [path]: open a project in Zed.
+# Without a path, opens the root of the git repository you are in, or the current folder.
+set -euo pipefail
+
+find_zed() {
+    if command -v zed >/dev/null 2>&1; then
+        command -v zed
+    elif [[ -x "${HOME}/.local/bin/zed" ]]; then
+        printf '%s' "${HOME}/.local/bin/zed"
+    else
+        printf 'dev: zed not found, run the Atelier installer\n' >&2
+        exit 1
+    fi
+}
+
+project_root() {
+    if [[ -n "${1:-}" ]]; then
+        printf '%s' "$1"
+    else
+        git rev-parse --show-toplevel 2>/dev/null || pwd
+    fi
+}
+
+main() {
+    local zed target
+    zed="$(find_zed)"
+    target="$(project_root "${1:-}")"
+    if [[ ! -e "${target}" ]]; then
+        printf 'dev: %s does not exist\n' "${target}" >&2
+        exit 1
+    fi
+    exec "${zed}" "${target}"
+}
+
+main "$@"

@@ -1,0 +1,892 @@
+mod nav_bar;
+mod probes;
+mod state;
+
+use gpui::{
+    Action, Anchor, AnyElement, App, AsyncWindowContext, ClickEvent, Context, Entity, EventEmitter,
+    FocusHandle, Focusable, Pixels, Render, SharedString, Task, WeakEntity, Window, actions, px,
+};
+use probes::{CiRun, Container, Probe, RunState, Snapshot, shell_quote};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use task::{HideStrategy, RevealStrategy, RevealTarget, Shell, SpawnInTerminal, TaskId};
+use ui::{
+    ContextMenu, Indicator, ListItem, ListItemSpacing, PopoverMenu, Tab, Tooltip, prelude::*,
+};
+use util::ResultExt as _;
+use workspace::{
+    Workspace,
+    dock::{DockPosition, Panel, PanelEvent},
+};
+
+pub use nav_bar::NavBar;
+pub use state::{DevOpsState, Tool};
+
+actions!(
+    atelier_dashboard,
+    [
+        /// Toggles focus on the Atelier DevOps panel.
+        ToggleFocus,
+        /// Reloads the state of every DevOps tool.
+        Refresh,
+    ]
+);
+
+/// Opens the DevOps panel on one tool, or closes it when that tool is already shown.
+#[derive(PartialEq, Clone, Default, Debug, Deserialize, JsonSchema, Action)]
+#[action(namespace = atelier_dashboard)]
+#[serde(deny_unknown_fields)]
+pub struct OpenTool {
+    pub tool: Tool,
+}
+
+pub fn init(cx: &mut App) {
+    cx.observe_new(|workspace: &mut Workspace, window, cx| {
+        workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
+            workspace.toggle_panel_focus::<DashboardPanel>(window, cx);
+        });
+        workspace.register_action(open_tool);
+
+        let Some(window) = window else {
+            return;
+        };
+        let workspace_handle = cx.weak_entity();
+        let state = cx.new(|cx| DevOpsState::new(workspace_handle.clone(), cx));
+        let nav_bar = cx.new(|cx| NavBar::new(workspace, workspace_handle, state, cx));
+        workspace.status_bar().update(cx, |status_bar, cx| {
+            status_bar.add_left_item(nav_bar, window, cx);
+        });
+    })
+    .detach();
+}
+
+fn devops_state(workspace: &Workspace, cx: &App) -> Option<Entity<DevOpsState>> {
+    let nav_bar = workspace.status_bar().read(cx).item_of_type::<NavBar>()?;
+    Some(nav_bar.read(cx).state.clone())
+}
+
+fn open_tool(
+    workspace: &mut Workspace,
+    action: &OpenTool,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(state) = devops_state(workspace, cx) else {
+        return;
+    };
+    let shown = is_panel_visible::<DashboardPanel>(workspace, cx)
+        && state.read(cx).visible_tool() == Some(action.tool);
+    if shown {
+        workspace.close_panel::<DashboardPanel>(window, cx);
+        return;
+    }
+    state.update(cx, |state, cx| {
+        state.active_tool = action.tool;
+        cx.notify();
+    });
+    workspace.open_panel::<DashboardPanel>(window, cx);
+}
+
+fn is_panel_visible<T: Panel>(workspace: &Workspace, cx: &App) -> bool {
+    let Some(panel) = workspace.panel::<T>(cx) else {
+        return false;
+    };
+    [
+        workspace.left_dock(),
+        workspace.bottom_dock(),
+        workspace.right_dock(),
+    ]
+    .into_iter()
+    .any(|dock| {
+        let dock = dock.read(cx);
+        dock.is_open()
+            && dock
+                .visible_panel()
+                .is_some_and(|visible| visible.panel_id() == panel.entity_id())
+    })
+}
+
+pub struct DashboardPanel {
+    workspace: WeakEntity<Workspace>,
+    state: Entity<DevOpsState>,
+    focus_handle: FocusHandle,
+    position: DockPosition,
+    pending_action: Option<SharedString>,
+    action_error: Option<SharedString>,
+    action_task: Task<()>,
+}
+
+impl DashboardPanel {
+    pub async fn load(
+        workspace: WeakEntity<Workspace>,
+        mut cx: AsyncWindowContext,
+    ) -> anyhow::Result<Entity<Self>> {
+        workspace.update_in(&mut cx, |workspace, _, cx| {
+            let state = devops_state(workspace, cx)
+                .ok_or_else(|| anyhow::anyhow!("the Atelier navigation bar is missing"))?;
+            let workspace = cx.weak_entity();
+            anyhow::Ok(cx.new(|cx| {
+                cx.observe(&state, |_, _, cx| cx.notify()).detach();
+                Self {
+                    workspace,
+                    state,
+                    focus_handle: cx.focus_handle(),
+                    position: DockPosition::Right,
+                    pending_action: None,
+                    action_error: None,
+                    action_task: Task::ready(()),
+                }
+            }))
+        })?
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.state.update(cx, |state, cx| state.refresh(cx));
+    }
+
+    fn run_command(
+        &mut self,
+        label: impl Into<SharedString>,
+        program: &'static str,
+        args: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.state.read(cx).root(cx) else {
+            return;
+        };
+        let executor = cx.background_executor().clone();
+        self.pending_action = Some(label.into());
+        self.action_error = None;
+        cx.notify();
+        self.action_task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(
+                    async move { probes::run(&executor, &root, program, &args).await },
+                )
+                .await;
+            this.update(cx, |this, cx| {
+                this.pending_action = None;
+                if let Err(error) = result {
+                    this.action_error = Some(format!("{program}: {error:#}").into());
+                }
+                this.refresh(cx);
+            })
+            .log_err();
+        });
+    }
+
+    fn run_in_terminal(&mut self, command: String, window: &mut Window, cx: &mut Context<Self>) {
+        let spawn = SpawnInTerminal {
+            id: TaskId(format!("atelier-dashboard: {command}")),
+            full_label: command.clone(),
+            label: command.clone(),
+            command: Some(command.clone()),
+            command_label: command,
+            cwd: self.state.read(cx).root(cx),
+            use_new_terminal: true,
+            allow_concurrent_runs: true,
+            reveal: RevealStrategy::Always,
+            reveal_target: RevealTarget::Dock,
+            hide: HideStrategy::Never,
+            shell: Shell::System,
+            show_summary: true,
+            show_command: true,
+            show_rerun: true,
+            ..Default::default()
+        };
+        match self.workspace.update(cx, |workspace, cx| {
+            workspace.spawn_in_terminal(spawn, window, cx)
+        }) {
+            Ok(task) => task.detach(),
+            Err(error) => {
+                self.action_error = Some(format!("{error:#}").into());
+                cx.notify();
+            }
+        }
+    }
+
+    fn button(
+        &self,
+        id: impl Into<SharedString>,
+        icon: IconName,
+        tooltip: &'static str,
+        handler: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        IconButton::new(ElementId::Name(id.into()), icon)
+            .icon_size(IconSize::Small)
+            .icon_color(Color::Muted)
+            .disabled(self.pending_action.is_some())
+            .tooltip(Tooltip::text(tooltip))
+            .on_click(
+                cx.listener(move |this, _: &ClickEvent, window, cx| handler(this, window, cx)),
+            )
+            .into_any_element()
+    }
+
+    fn terminal_button(
+        &self,
+        id: impl Into<SharedString>,
+        icon: IconName,
+        tooltip: &'static str,
+        command: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.button(
+            id,
+            icon,
+            tooltip,
+            move |this, window, cx| this.run_in_terminal(command.clone(), window, cx),
+            cx,
+        )
+    }
+
+    fn command_button(
+        &self,
+        id: impl Into<SharedString>,
+        icon: IconName,
+        tooltip: &'static str,
+        program: &'static str,
+        args: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let label = SharedString::from(format!("{program} {}", args.join(" ")));
+        self.button(
+            id,
+            icon,
+            tooltip,
+            move |this, _, cx| this.run_command(label.clone(), program, args.clone(), cx),
+            cx,
+        )
+    }
+
+    fn render_header(
+        &self,
+        tool: Option<Tool>,
+        actions: Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let refreshing = self.state.read(cx).refreshing;
+        let title = tool.map_or("DevOps", Tool::label);
+
+        h_flex()
+            .h(Tab::container_height(cx))
+            .flex_none()
+            .px_2()
+            .gap_2()
+            .justify_between()
+            .border_b_1()
+            .border_color(cx.theme().colors().border)
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .gap_2()
+                    .child(Label::new(title).size(LabelSize::Small))
+                    .when_some(self.pending_action.clone(), |this, action| {
+                        this.child(
+                            LoadingLabel::new(action)
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .truncate(),
+                        )
+                    }),
+            )
+            .child(
+                h_flex().children(actions).child(
+                    IconButton::new("atelier-dashboard-refresh", IconName::RotateCw)
+                        .icon_size(IconSize::Small)
+                        .icon_color(Color::Muted)
+                        .disabled(refreshing)
+                        .tooltip(Tooltip::text("Refresh"))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh(cx))),
+                ),
+            )
+    }
+
+    /// Header actions and rows of one tool.
+    fn render_tool(
+        &self,
+        tool: Tool,
+        snapshot: &Snapshot,
+        cx: &mut Context<Self>,
+    ) -> (Vec<AnyElement>, Vec<AnyElement>) {
+        match tool {
+            Tool::Ci => (Vec::new(), self.render_ci(&snapshot.ci, cx)),
+            Tool::Docker => self.render_docker(&snapshot.docker, cx),
+            Tool::Kubernetes => self.render_kubernetes(&snapshot.kubernetes, cx),
+            Tool::Helm => self.render_helm(&snapshot.helm, cx),
+            Tool::Terraform => self.render_terraform(&snapshot.terraform, cx),
+        }
+    }
+
+    fn render_ci(&self, probe: &Probe<Vec<CiRun>>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let runs = match probe {
+            None => return Vec::new(),
+            Some(Err(error)) => return vec![message(error.clone())],
+            Some(Ok(runs)) => runs,
+        };
+        if runs.is_empty() {
+            return vec![message("No runs yet".into())];
+        }
+
+        runs.iter()
+            .map(|run| {
+                let state = run.state();
+                let color = match state {
+                    RunState::Success => Color::Success,
+                    RunState::Failure => Color::Error,
+                    RunState::Running => Color::Warning,
+                    RunState::Neutral => Color::Muted,
+                };
+                let id = run.database_id.to_string();
+                let mut actions = Vec::new();
+                match state {
+                    RunState::Running => actions.push(self.terminal_button(
+                        format!("ci-watch-{id}"),
+                        IconName::Eye,
+                        "Watch in terminal",
+                        format!("gh run watch {id}"),
+                        cx,
+                    )),
+                    RunState::Failure => actions.push(self.command_button(
+                        format!("ci-rerun-{id}"),
+                        IconName::Rerun,
+                        "Re-run failed jobs",
+                        "gh",
+                        vec!["run".into(), "rerun".into(), id.clone(), "--failed".into()],
+                        cx,
+                    )),
+                    RunState::Success | RunState::Neutral => {}
+                }
+                let url = run.url.clone();
+                row(
+                    format!("ci-{id}"),
+                    Some(color),
+                    run.display_title.clone(),
+                    format!("{} · {}", run.workflow_name, run.head_branch),
+                )
+                .on_click(move |_, _, cx| cx.open_url(&url))
+                .when(!actions.is_empty(), |row| {
+                    row.end_slot_on_hover(h_flex().children(actions))
+                })
+                .into_any_element()
+            })
+            .collect()
+    }
+
+    fn render_docker(
+        &self,
+        probe: &Probe<probes::Docker>,
+        cx: &mut Context<Self>,
+    ) -> (Vec<AnyElement>, Vec<AnyElement>) {
+        let docker = match probe {
+            None => return (Vec::new(), Vec::new()),
+            Some(Err(error)) => return (Vec::new(), vec![message(error.clone())]),
+            Some(Ok(docker)) => docker,
+        };
+
+        let engine = docker.engine;
+        let mut header_actions = Vec::new();
+        if docker.compose {
+            header_actions.push(self.terminal_button(
+                "compose-up",
+                IconName::PlayOutlined,
+                "Compose up",
+                format!("{engine} compose up -d"),
+                cx,
+            ));
+            header_actions.push(self.terminal_button(
+                "compose-down",
+                IconName::Stop,
+                "Compose down",
+                format!("{engine} compose down"),
+                cx,
+            ));
+        }
+
+        let rows = if docker.containers.is_empty() {
+            vec![message("No containers".into())]
+        } else {
+            docker
+                .containers
+                .iter()
+                .map(|container| self.render_container(engine, container, cx))
+                .collect()
+        };
+        (header_actions, rows)
+    }
+
+    fn render_container(
+        &self,
+        engine: &'static str,
+        container: &Container,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let name = container.name.clone();
+        let mut actions = vec![self.terminal_button(
+            format!("container-logs-{name}"),
+            IconName::Terminal,
+            "Follow logs",
+            format!("{engine} logs --follow --tail 200 {}", shell_quote(&name)),
+            cx,
+        )];
+        if container.is_running() {
+            actions.push(self.command_button(
+                format!("container-restart-{name}"),
+                IconName::RotateCw,
+                "Restart",
+                engine,
+                vec!["restart".into(), name.clone()],
+                cx,
+            ));
+            actions.push(self.command_button(
+                format!("container-stop-{name}"),
+                IconName::Stop,
+                "Stop",
+                engine,
+                vec!["stop".into(), name.clone()],
+                cx,
+            ));
+        } else {
+            actions.push(self.command_button(
+                format!("container-start-{name}"),
+                IconName::PlayOutlined,
+                "Start",
+                engine,
+                vec!["start".into(), name.clone()],
+                cx,
+            ));
+        }
+        let color = if container.is_running() {
+            Color::Success
+        } else {
+            Color::Muted
+        };
+        row(
+            format!("container-{name}"),
+            Some(color),
+            name,
+            format!("{} · {}", container.status, container.image),
+        )
+        .end_slot_on_hover(h_flex().children(actions))
+        .into_any_element()
+    }
+
+    fn render_kubernetes(
+        &self,
+        probe: &Probe<probes::Kubernetes>,
+        cx: &mut Context<Self>,
+    ) -> (Vec<AnyElement>, Vec<AnyElement>) {
+        let kubernetes = match probe {
+            None => return (Vec::new(), Vec::new()),
+            Some(Err(error)) => return (Vec::new(), vec![message(error.clone())]),
+            Some(Ok(kubernetes)) => kubernetes,
+        };
+
+        let mut header_actions = Vec::new();
+        if kubernetes.contexts.len() > 1 {
+            header_actions.push(self.render_context_menu(kubernetes, cx).into_any_element());
+        }
+
+        let mut rows = vec![
+            row(
+                "kubernetes-context",
+                None,
+                kubernetes.context.clone(),
+                kubernetes.namespace.clone(),
+            )
+            .into_any_element(),
+        ];
+        match &kubernetes.deployments {
+            Err(error) => rows.push(message(error.clone())),
+            Ok(deployments) if deployments.is_empty() => {
+                rows.push(message("No deployments in this namespace".into()))
+            }
+            Ok(deployments) => {
+                for deployment in deployments {
+                    let name = deployment.name.to_string();
+                    let color = if deployment.desired == 0 {
+                        Color::Muted
+                    } else if deployment.ready >= deployment.desired {
+                        Color::Success
+                    } else {
+                        Color::Warning
+                    };
+                    let actions = h_flex()
+                        .child(self.terminal_button(
+                            format!("deployment-logs-{name}"),
+                            IconName::Terminal,
+                            "Follow logs",
+                            format!(
+                                "kubectl logs --follow --tail 200 deployment/{}",
+                                shell_quote(&name)
+                            ),
+                            cx,
+                        ))
+                        .child(self.command_button(
+                            format!("deployment-restart-{name}"),
+                            IconName::RotateCw,
+                            "Rollout restart",
+                            "kubectl",
+                            vec![
+                                "rollout".into(),
+                                "restart".into(),
+                                format!("deployment/{name}"),
+                            ],
+                            cx,
+                        ));
+                    rows.push(
+                        row(
+                            format!("deployment-{name}"),
+                            Some(color),
+                            deployment.name.clone(),
+                            format!("{}/{} ready", deployment.ready, deployment.desired),
+                        )
+                        .end_slot_on_hover(actions)
+                        .into_any_element(),
+                    );
+                }
+            }
+        }
+        (header_actions, rows)
+    }
+
+    fn render_context_menu(
+        &self,
+        kubernetes: &probes::Kubernetes,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let panel = cx.weak_entity();
+        let contexts = kubernetes.contexts.clone();
+        let current = kubernetes.context.clone();
+        PopoverMenu::new("kubernetes-context-menu")
+            .trigger_with_tooltip(
+                IconButton::new("kubernetes-context-trigger", IconName::ChevronUpDown)
+                    .icon_size(IconSize::Small)
+                    .icon_color(Color::Muted)
+                    .disabled(self.pending_action.is_some()),
+                Tooltip::text("Switch context"),
+            )
+            .anchor(Anchor::TopRight)
+            .menu(move |window, cx| {
+                let panel = panel.clone();
+                let contexts = contexts.clone();
+                let current = current.clone();
+                Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+                    for context in contexts {
+                        let panel = panel.clone();
+                        let toggled = context == current;
+                        let name = context.to_string();
+                        menu = menu.toggleable_entry(
+                            context,
+                            toggled,
+                            IconPosition::Start,
+                            None,
+                            move |_, cx| {
+                                panel
+                                    .update(cx, |panel, cx| {
+                                        panel.run_command(
+                                            format!("use-context {name}"),
+                                            "kubectl",
+                                            vec![
+                                                "config".into(),
+                                                "use-context".into(),
+                                                name.clone(),
+                                            ],
+                                            cx,
+                                        )
+                                    })
+                                    .log_err();
+                            },
+                        );
+                    }
+                    menu
+                }))
+            })
+    }
+
+    fn render_helm(
+        &self,
+        probe: &Probe<probes::Helm>,
+        cx: &mut Context<Self>,
+    ) -> (Vec<AnyElement>, Vec<AnyElement>) {
+        let helm = match probe {
+            None => return (Vec::new(), Vec::new()),
+            Some(Err(error)) => return (Vec::new(), vec![message(error.clone())]),
+            Some(Ok(helm)) => helm,
+        };
+
+        let mut header_actions = Vec::new();
+        if helm.chart_in_project {
+            header_actions.push(self.terminal_button(
+                "helm-lint",
+                IconName::Check,
+                "Lint chart",
+                "helm lint .".into(),
+                cx,
+            ));
+        }
+
+        let rows = match &helm.releases {
+            Err(error) => vec![message(error.clone())],
+            Ok(releases) if releases.is_empty() => {
+                vec![message("No releases in this namespace".into())]
+            }
+            Ok(releases) => releases
+                .iter()
+                .map(|release| {
+                    let name = release.name.clone();
+                    let color = match release.status.as_str() {
+                        "deployed" => Color::Success,
+                        "failed" => Color::Error,
+                        _ => Color::Warning,
+                    };
+                    let actions = h_flex()
+                        .child(self.terminal_button(
+                            format!("helm-history-{name}"),
+                            IconName::Book,
+                            "History",
+                            format!("helm history {}", shell_quote(&name)),
+                            cx,
+                        ))
+                        .child(self.terminal_button(
+                            format!("helm-rollback-{name}"),
+                            IconName::Undo,
+                            "Roll back to the previous revision",
+                            format!("helm rollback {}", shell_quote(&name)),
+                            cx,
+                        ));
+                    row(
+                        format!("helm-{name}"),
+                        Some(color),
+                        name,
+                        format!("{} · rev {}", release.chart, release.revision),
+                    )
+                    .end_slot_on_hover(actions)
+                    .into_any_element()
+                })
+                .collect(),
+        };
+        (header_actions, rows)
+    }
+
+    fn render_terraform(
+        &self,
+        probe: &Probe<probes::Terraform>,
+        cx: &mut Context<Self>,
+    ) -> (Vec<AnyElement>, Vec<AnyElement>) {
+        let terraform = match probe {
+            None => return (Vec::new(), Vec::new()),
+            Some(Err(error)) => return (Vec::new(), vec![message(error.clone())]),
+            Some(Ok(terraform)) => terraform,
+        };
+        let binary = terraform.binary;
+
+        let header_actions = if terraform.initialized {
+            vec![
+                self.terminal_button(
+                    "terraform-plan",
+                    IconName::FileDiff,
+                    "Plan",
+                    format!("{binary} plan"),
+                    cx,
+                ),
+                self.terminal_button(
+                    "terraform-apply",
+                    IconName::PlayOutlined,
+                    "Apply",
+                    format!("{binary} apply"),
+                    cx,
+                ),
+            ]
+        } else {
+            vec![self.terminal_button(
+                "terraform-init",
+                IconName::Download,
+                "Init",
+                format!("{binary} init"),
+                cx,
+            )]
+        };
+
+        let (color, detail) = if terraform.initialized {
+            (Color::Success, "initialized")
+        } else {
+            (Color::Warning, "not initialized")
+        };
+        let rows = vec![
+            row(
+                "terraform-workspace",
+                Some(color),
+                terraform.workspace.clone(),
+                detail,
+            )
+            .into_any_element(),
+        ];
+        (header_actions, rows)
+    }
+}
+
+fn row(
+    id: impl Into<SharedString>,
+    state: Option<Color>,
+    label: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
+) -> ListItem {
+    ListItem::new(ElementId::Name(id.into()))
+        .spacing(ListItemSpacing::Dense)
+        // Rows without a state keep an empty slot so every label stays aligned.
+        .start_slot(
+            div()
+                .w(px(8.))
+                .flex_none()
+                .children(state.map(|color| Indicator::dot().color(color))),
+        )
+        .child(
+            h_flex()
+                .min_w_0()
+                .gap_2()
+                .child(Label::new(label).truncate())
+                .child(
+                    Label::new(detail)
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .truncate(),
+                ),
+        )
+}
+
+fn message(text: SharedString) -> AnyElement {
+    h_flex()
+        .px_2()
+        .py_0p5()
+        .child(
+            Label::new(text)
+                .size(LabelSize::Small)
+                .color(Color::Muted)
+                .truncate(),
+        )
+        .into_any_element()
+}
+
+impl Render for DashboardPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (snapshot, tool, has_root) = {
+            let state = self.state.read(cx);
+            (
+                state.snapshot.clone(),
+                state.visible_tool(),
+                state.root(cx).is_some(),
+            )
+        };
+        let (actions, body) = match (snapshot, tool) {
+            (None, _) if !has_root => (
+                Vec::new(),
+                vec![message(
+                    "Open a local folder to see its DevOps tools".into(),
+                )],
+            ),
+            (None, _) => (Vec::new(), vec![message("Loading…".into())]),
+            (Some(_), None) => (
+                Vec::new(),
+                vec![message("No DevOps tool found for this project".into())],
+            ),
+            (Some(snapshot), Some(tool)) => self.render_tool(tool, &snapshot, cx),
+        };
+
+        v_flex()
+            .id("atelier-dashboard")
+            .key_context("AtelierDashboard")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh(cx)))
+            .size_full()
+            .bg(cx.theme().colors().panel_background)
+            .child(self.render_header(tool, actions, cx))
+            .when_some(self.action_error.clone(), |this, error| {
+                this.child(
+                    h_flex()
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(cx.theme().colors().border)
+                        .child(
+                            Label::new(error)
+                                .size(LabelSize::Small)
+                                .color(Color::Error)
+                                .truncate(),
+                        )
+                        .child(
+                            IconButton::new("atelier-dashboard-dismiss", IconName::Close)
+                                .icon_size(IconSize::Small)
+                                .icon_color(Color::Muted)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.action_error = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .child(
+                v_flex()
+                    .id("atelier-dashboard-rows")
+                    .flex_1()
+                    .min_h_0()
+                    .py_1()
+                    .overflow_y_scroll()
+                    .children(body),
+            )
+    }
+}
+
+impl EventEmitter<PanelEvent> for DashboardPanel {}
+
+impl Focusable for DashboardPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Panel for DashboardPanel {
+    fn persistent_name() -> &'static str {
+        "AtelierDashboard"
+    }
+
+    fn panel_key() -> &'static str {
+        "AtelierDashboard"
+    }
+
+    fn position(&self, _: &Window, _: &App) -> DockPosition {
+        self.position
+    }
+
+    fn position_is_valid(&self, _: DockPosition) -> bool {
+        true
+    }
+
+    fn set_position(&mut self, position: DockPosition, _: &mut Window, cx: &mut Context<Self>) {
+        self.position = position;
+        cx.notify();
+    }
+
+    fn default_size(&self, _: &Window, _: &App) -> Pixels {
+        px(320.)
+    }
+
+    fn icon(&self, _: &Window, _: &App) -> Option<IconName> {
+        Some(IconName::Server)
+    }
+
+    fn icon_tooltip(&self, _: &Window, _: &App) -> Option<&'static str> {
+        Some("DevOps")
+    }
+
+    fn toggle_action(&self) -> Box<dyn Action> {
+        Box::new(ToggleFocus)
+    }
+
+    fn activation_priority(&self) -> u32 {
+        4
+    }
+}

@@ -915,6 +915,10 @@ impl Dock {
         }
     }
 
+    pub fn panels(&self) -> impl Iterator<Item = &Arc<dyn PanelHandle>> {
+        self.panel_entries.iter().map(|entry| &entry.panel)
+    }
+
     pub fn panels_len(&self) -> usize {
         self.panel_entries.len()
     }
@@ -975,7 +979,7 @@ impl Dock {
 
     /// Panel buttons focus this before dispatching their action. A zoomed panel isn't rendered
     /// inside its dock, so the dock's own handle would be outside the frame and the action dropped.
-    pub(crate) fn panel_button_focus_handle(&self, window: &Window, cx: &App) -> FocusHandle {
+    pub fn panel_button_focus_handle(&self, window: &Window, cx: &App) -> FocusHandle {
         self.zoomed_panel(window, cx)
             .map(|panel| panel.panel_focus_handle(cx))
             .unwrap_or_else(|| self.focus_handle.clone())
