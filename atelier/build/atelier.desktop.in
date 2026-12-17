@@ -1,0 +1,19 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Atelier
+GenericName=Code Editor
+Comment=A free DevOps code editor. Your code never leaves your machine.
+TryExec=@BIN@
+StartupNotify=true
+Exec=@BIN@ %U
+Icon=@ICON@
+StartupWMClass=dev.atelier.Atelier
+Categories=Utility;TextEditor;Development;IDE;
+Keywords=atelier;editor;devops;
+MimeType=text/plain;application/x-zerosize;
+Actions=NewWorkspace;
+
+[Desktop Action NewWorkspace]
+Exec=@BIN@ --new %U
+Name=Open a new workspace

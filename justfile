@@ -44,3 +44,7 @@ lint:
 # Install Zed-free settings, extensions and tools (the classic installer)
 setup:
     bash atelier/install.sh
+
+# Install the release build: ~/.local/atelier.app, `atelier` command, app menu entry
+install: build
+    bash atelier/build/install-editor.sh

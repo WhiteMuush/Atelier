@@ -44,10 +44,10 @@ pub static RELEASE_CHANNEL: LazyLock<ReleaseChannel> =
 #[cfg(target_os = "windows")]
 pub fn app_identifier() -> &'static str {
     match *RELEASE_CHANNEL {
-        ReleaseChannel::Dev => "Zed-Editor-Dev",
-        ReleaseChannel::Nightly => "Zed-Editor-Nightly",
-        ReleaseChannel::Preview => "Zed-Editor-Preview",
-        ReleaseChannel::Stable => "Zed-Editor-Stable",
+        ReleaseChannel::Dev => "Atelier-Editor-Dev",
+        ReleaseChannel::Nightly => "Atelier-Editor-Nightly",
+        ReleaseChannel::Preview => "Atelier-Editor-Preview",
+        ReleaseChannel::Stable => "Atelier-Editor-Stable",
     }
 }
 
@@ -205,10 +205,10 @@ impl ReleaseChannel {
     /// Returns the display name for this [`ReleaseChannel`].
     pub fn display_name(&self) -> &'static str {
         match self {
-            ReleaseChannel::Dev => "Zed Dev",
-            ReleaseChannel::Nightly => "Zed Nightly",
-            ReleaseChannel::Preview => "Zed Preview",
-            ReleaseChannel::Stable => "Zed",
+            ReleaseChannel::Dev => "Atelier Dev",
+            ReleaseChannel::Nightly => "Atelier Nightly",
+            ReleaseChannel::Preview => "Atelier Preview",
+            ReleaseChannel::Stable => "Atelier",
         }
     }
 
@@ -227,19 +227,19 @@ impl ReleaseChannel {
         if cfg!(target_os = "windows") {
             // Must match the AppUserModelID on the Windows installer's shortcuts.
             match self {
-                ReleaseChannel::Dev => "ZedIndustries.Zed.Dev",
-                ReleaseChannel::Nightly => "ZedIndustries.Zed.Nightly",
-                ReleaseChannel::Preview => "ZedIndustries.Zed.Preview",
-                ReleaseChannel::Stable => "ZedIndustries.Zed",
+                ReleaseChannel::Dev => "Atelier.Atelier.Dev",
+                ReleaseChannel::Nightly => "Atelier.Atelier.Nightly",
+                ReleaseChannel::Preview => "Atelier.Atelier.Preview",
+                ReleaseChannel::Stable => "Atelier.Atelier",
             }
         } else {
             // Used as the Wayland application ID and X11 WM_CLASS.
             // Must also match the macOS bundle identifier.
             match self {
-                ReleaseChannel::Dev => "dev.zed.Zed-Dev",
-                ReleaseChannel::Nightly => "dev.zed.Zed-Nightly",
-                ReleaseChannel::Preview => "dev.zed.Zed-Preview",
-                ReleaseChannel::Stable => "dev.zed.Zed",
+                ReleaseChannel::Dev => "dev.atelier.Atelier-Dev",
+                ReleaseChannel::Nightly => "dev.atelier.Atelier-Nightly",
+                ReleaseChannel::Preview => "dev.atelier.Atelier-Preview",
+                ReleaseChannel::Stable => "dev.atelier.Atelier",
             }
         }
     }
