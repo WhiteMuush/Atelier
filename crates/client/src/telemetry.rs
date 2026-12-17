@@ -1,5 +1,8 @@
 mod event_coalescer;
 
+/// Atelier sends no telemetry: events are dropped before being queued.
+const ATELIER_TELEMETRY_REMOVED: bool = true;
+
 use crate::TelemetrySettings;
 use anyhow::{Context as _, Result};
 use clock::SystemClock;
@@ -585,6 +588,9 @@ impl Telemetry {
     }
 
     fn report_event(self: &Arc<Self>, mut event: Event) {
+        if ATELIER_TELEMETRY_REMOVED {
+            return;
+        }
         let mut state = self.state.lock();
         // RUST_LOG=telemetry=trace to debug telemetry events
         log::trace!(target: "telemetry", "{:?}", event);
@@ -679,6 +685,9 @@ impl Telemetry {
     }
 
     pub async fn flush_events_inner(self: &Arc<Self>) -> Result<()> {
+        if ATELIER_TELEMETRY_REMOVED {
+            return Ok(());
+        }
         let (json_bytes, request_body) = {
             let mut state = self.state.lock();
             state.first_event_date_time = None;

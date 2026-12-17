@@ -1,4 +1,6 @@
 use anyhow::{Context as _, Result};
+const ATELIER_UPLOADS_REMOVED: bool = true;
+
 use client::{Client, telemetry::MINIDUMP_ENDPOINT};
 use feature_flags::FeatureFlagAppExt;
 use futures::{AsyncReadExt, TryStreamExt};
@@ -257,6 +259,10 @@ fn log_worktree_diagnostics(
 }
 
 pub async fn upload_previous_minidumps(client: Arc<Client>) -> anyhow::Result<()> {
+    // Atelier: nothing is uploaded to Zed Industries.
+    if ATELIER_UPLOADS_REMOVED {
+        return Ok(());
+    }
     let Some(minidump_endpoint) = MINIDUMP_ENDPOINT.as_ref() else {
         log::warn!("Minidump endpoint not set");
         return Ok(());
@@ -462,6 +468,10 @@ struct BuildTiming {
 // So, we have it upload the timings on their behalf, it'd be better to do
 // this more directly in ./script/cargo-timing-info.js.
 async fn upload_build_timings(_client: Arc<Client>) -> Result<()> {
+    // Atelier: nothing is uploaded to Zed Industries.
+    if ATELIER_UPLOADS_REMOVED {
+        return Ok(());
+    }
     let build_timings_dir = paths::data_dir().join("build_timings");
 
     if !build_timings_dir.exists() {

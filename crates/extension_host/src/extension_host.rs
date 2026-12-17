@@ -464,7 +464,7 @@ impl ExtensionStore {
             initial_index_load.await;
             this.update(cx, |this, cx| this.auto_install_extensions(cx))
                 .ok();
-            this.update(cx, |this, cx| this.check_for_updates(cx)).ok();
+            // Atelier: no automatic update check against the extension catalogue.
         })
         .detach();
 

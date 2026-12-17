@@ -12,7 +12,7 @@ readonly RELEASE_DIR="${REPO_DIR}/target/release"
 
 check_build() {
     local bin
-    for bin in zed cli; do
+    for bin in atelier cli; do
         [[ -x "${RELEASE_DIR}/${bin}" ]] || { printf 'missing %s, run: just build\n' "${RELEASE_DIR}/${bin}" >&2; exit 1; }
     done
 }
@@ -20,7 +20,7 @@ check_build() {
 install_bundle() {
     mkdir -p "${APP_DIR}/bin" "${APP_DIR}/libexec" "${APP_DIR}/share/icons/hicolor/512x512/apps" "${APP_DIR}/share/icons/hicolor/1024x1024/apps"
     install -m 755 "${RELEASE_DIR}/cli" "${APP_DIR}/bin/atelier"
-    install -m 755 "${RELEASE_DIR}/zed" "${APP_DIR}/libexec/atelier-editor"
+    install -m 755 "${RELEASE_DIR}/atelier" "${APP_DIR}/libexec/atelier-editor"
     install -m 644 "${REPO_DIR}/atelier/assets/icon-512.png" "${APP_DIR}/share/icons/hicolor/512x512/apps/atelier.png"
     install -m 644 "${REPO_DIR}/atelier/assets/icon-1024.png" "${APP_DIR}/share/icons/hicolor/1024x1024/apps/atelier.png"
 }

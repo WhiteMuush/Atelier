@@ -397,8 +397,8 @@ fn main() {
         KeyValueStore::from_app_db(&app_db),
     ));
 
-    let should_install_crash_handler =
-        client::telemetry::should_install_crash_handler(*release_channel::RELEASE_CHANNEL);
+    // Atelier: no crash handler, so no minidump is written or uploaded.
+    let should_install_crash_handler = false;
 
     let crash_handler = if should_install_crash_handler {
         Some(
@@ -1839,7 +1839,13 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
     }
 }
 
+const ATELIER_NO_SIGN_IN: bool = true;
+
 async fn authenticate(client: Arc<Client>, cx: &AsyncApp) -> Result<()> {
+    // Atelier: no Zed account, never sign in at startup.
+    if ATELIER_NO_SIGN_IN {
+        return Ok(());
+    }
     if stdout_is_a_pty() {
         if client::IMPERSONATE_LOGIN.is_some() {
             client.sign_in_with_optional_connect(false, cx).await?;
