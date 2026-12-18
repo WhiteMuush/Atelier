@@ -1,22 +1,19 @@
 name: Report a bug
-description: Report a problem with Zed.
-type: Bug
+description: Report a problem with Atelier.
 labels: "state:needs triage"
 body:
   - type: markdown
     attributes:
       value: |
-        Is this bug already reported? Upvote to get it noticed faster. [Here’s the search](https://github.com/zed-industries/zed/issues). Upvote means giving it a :+1: reaction.
+        Is this bug already reported? Upvote to get it noticed faster. [Here’s the search](https://github.com/WhiteMuush/Atelier/issues). Upvote means giving it a :+1: reaction.
 
-        Feature request? Please open in [discussions](https://github.com/zed-industries/zed/discussions/new/choose) instead.
-
-        Just have a question or need support? Welcome to [Discord Support Forums](https://discord.com/invite/zedindustries).
+        Feature request? Open a blank issue instead.
   - type: textarea
     attributes:
       label: Reproduction steps
-      description: A step-by-step description of how to reproduce the bug from a **clean Zed install**. The more context you provide, the easier it is to find and fix the problem fast.
+      description: A step-by-step description of how to reproduce the bug from a **clean Atelier install**. The more context you provide, the easier it is to find and fix the problem fast.
       placeholder: |
-        1. Start Zed
+        1. Start Atelier
         2. Click X
     validations:
       required: true
@@ -33,25 +30,22 @@ body:
   - type: textarea
     id: environment
     attributes:
-      label: Zed version and system specs
+      label: Atelier version and system specs
       description: |
-        Open the command palette in Zed, then type “zed: copy system specs into clipboard”.
+        Run `atelier --version` in a terminal and paste the output, with your Linux distribution.
       placeholder: |
-        Zed: v0.215.0 (Zed Nightly bfe141ea79aa4984028934067ba75c48d99136ae)
-        OS: macOS 15.1
-        Memory: 36 GiB
-        Architecture: aarch64
+        Atelier dev 933270d68d (Fedora 43)
     validations:
       required: true
   - type: textarea
     attributes:
-      label: Attach Zed log file
+      label: Attach Atelier log file
       description: |
-        Open the command palette in Zed, then type `zed: open log` to see the last 1000 lines. Or type `zed: reveal log in file manager` in the command palette to reveal the log file itself.
+        Open the command palette and search for “open log”, then paste the last lines.
 
         ⚠️ **Please review your log file for secrets (API keys, tokens, etc.) and partially or fully redact them before posting.**
       value: |
-        <details><summary>Zed.log</summary>
+        <details><summary>Atelier log</summary>
 
         <!-- Paste your log inside the code block. -->
         ```log
@@ -63,9 +57,9 @@ body:
       required: false
   - type: textarea
     attributes:
-      label: Relevant Zed settings
+      label: Relevant Atelier settings
       description: |
-        Open the command palette in Zed, then type “zed: open settings file” and copy/paste any relevant (e.g., LSP-specific) settings.
+        Open the command palette in Atelier, then search for “open settings file” and copy/paste any relevant (e.g., LSP-specific) settings.
 
         ⚠️ **Please review your settings file for secrets (API keys, tokens, etc.) and partially or fully redact them before posting.**
       value: |
@@ -83,7 +77,7 @@ body:
     attributes:
       label: Relevant Keymap
       description: |
-        Open the command palette in Zed, then type “zed: open keymap file” and copy/paste the file’s contents.
+        Open the command palette in Atelier, then search for “open keymap file” and copy/paste the file’s contents.
       value: |
         <details><summary>keymap.json</summary>
 
@@ -99,7 +93,7 @@ body:
     attributes:
       label: (for AI issues) Model provider details
       placeholder: |
-        - Provider: (Anthropic via ZedPro, Anthropic via API key, Copilot Chat, Mistral, OpenAI, etc.)
+        - Provider: (Anthropic via API key, Copilot Chat, Mistral, OpenAI, etc.)
         - Model Name: (Claude Sonnet 4.5, Gemini 3.1 Pro, GPT-5)
         - Feature: (Agent Panel, Edit Prediction, or Git commit message generation)
         - Other details (ACPs, MCPs, other settings, etc.):
