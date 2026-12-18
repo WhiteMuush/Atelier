@@ -10,7 +10,7 @@ built for DevOps and DevSecOps work. It brings into one place what a
 DevOps engineer otherwise spreads across a dozen tools: Kubernetes, CI/CD,
 git and forges, Terraform, Ansible, containers and security scanning.
 
-It is a fork of the Zed editor, rebranded, with every Zed Industries
+It is an independent editor built from the Zed source code, rebranded, with every Zed Industries
 service removed, and with DevOps modules built in.
 
 ### Principles
@@ -35,7 +35,7 @@ Each step ships something usable and gets its own spec and plan.
 
 | Step | Content |
 |---|---|
-| 0. Foundation | This document: fork layout, rebranding, Zed services removed, build and install on Linux. |
+| 0. Foundation | This document: source layout, rebranding, Zed services removed, build and install on Linux. |
 | 1. DevOps shell | Navigation bar and panel framework (started in `editor/atelier_dashboard`, see `2026-12-17-unified-nav-bar-design.md`). |
 | 2. Kubernetes | Cluster explorer, live logs, exec into a pod, port-forward, scale and restart, with confirmation before any change. |
 | 3. CI/CD | GitLab and GitHub pipelines, job logs, retry, cancel, trigger. |

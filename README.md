@@ -49,8 +49,9 @@ Design documents live in [`atelier/docs/specs`](atelier/docs/specs).
 
 ## Origin and license
 
-Atelier is a fork of the [Zed](https://github.com/zed-industries/zed) code
-editor by Zed Industries, Inc., whose copyright notices are kept. Zed is a
+Atelier is an independent editor built from the source code of the
+[Zed](https://github.com/zed-industries/zed) code editor by Zed Industries,
+Inc., whose copyright notices are kept. Zed is a
 trademark of Zed Industries; Atelier is not affiliated with or endorsed by
 Zed Industries.
 
