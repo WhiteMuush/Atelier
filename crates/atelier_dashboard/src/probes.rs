@@ -95,12 +95,17 @@ impl WorkloadKind {
     }
 }
 
+#[derive(Clone)]
 pub struct Workload {
     pub kind: WorkloadKind,
     pub namespace: SharedString,
     pub name: SharedString,
     pub ready: u32,
     pub desired: u32,
+    /// Image of the first container.
+    pub image: Option<String>,
+    /// First port declared by a container, for port-forward.
+    pub port: Option<u16>,
 }
 
 impl Workload {
@@ -575,6 +580,30 @@ fn parse_workloads(output: &str) -> Result<Vec<Workload>> {
     #[derive(Deserialize, Default)]
     struct Spec {
         replicas: Option<u32>,
+        #[serde(default)]
+        template: Template,
+    }
+    #[derive(Deserialize, Default)]
+    struct Template {
+        #[serde(default)]
+        spec: PodSpec,
+    }
+    #[derive(Deserialize, Default)]
+    struct PodSpec {
+        #[serde(default)]
+        containers: Vec<ContainerSpec>,
+    }
+    #[derive(Deserialize, Default)]
+    struct ContainerSpec {
+        #[serde(default)]
+        image: Option<String>,
+        #[serde(default)]
+        ports: Vec<PortSpec>,
+    }
+    #[derive(Deserialize, Default)]
+    #[serde(rename_all = "camelCase")]
+    struct PortSpec {
+        container_port: Option<u16>,
     }
     #[derive(Deserialize, Default)]
     #[serde(rename_all = "camelCase")]
@@ -598,6 +627,21 @@ fn parse_workloads(output: &str) -> Result<Vec<Workload>> {
                 name: item.metadata.name.into(),
                 ready: item.status.ready_replicas.unwrap_or(0),
                 desired: item.spec.replicas.unwrap_or(1),
+                image: item
+                    .spec
+                    .template
+                    .spec
+                    .containers
+                    .first()
+                    .and_then(|container| container.image.clone()),
+                port: item
+                    .spec
+                    .template
+                    .spec
+                    .containers
+                    .iter()
+                    .flat_map(|container| &container.ports)
+                    .find_map(|port| port.container_port),
             })
         })
         .collect())
@@ -717,7 +761,7 @@ mod tests {
     #[test]
     fn parses_kubectl_workloads() {
         let output = r#"{"kind":"List","items":[
-            {"kind":"Deployment","metadata":{"name":"api","namespace":"web"},"spec":{"replicas":3},"status":{"readyReplicas":2}},
+            {"kind":"Deployment","metadata":{"name":"api","namespace":"web"},"spec":{"replicas":3,"template":{"spec":{"containers":[{"image":"shop/api:1.2","ports":[{"containerPort":8080}]}]}}},"status":{"readyReplicas":2}},
             {"kind":"StatefulSet","metadata":{"name":"db","namespace":"data"},"spec":{"replicas":1},"status":{"readyReplicas":1}},
             {"kind":"Deployment","metadata":{"name":"idle","namespace":"web"},"spec":{"replicas":0},"status":{}},
             {"kind":"DaemonSet","metadata":{"name":"agent","namespace":"web"},"spec":{},"status":{}}
@@ -743,6 +787,8 @@ mod tests {
                 (WorkloadKind::Deployment, "web", "idle", 0, 0),
             ]
         );
+        assert_eq!(workloads[0].image.as_deref(), Some("shop/api:1.2"));
+        assert_eq!(workloads[0].port, Some(8080));
     }
 
     #[test]
@@ -753,6 +799,7 @@ mod tests {
         let workloads = parse_workloads(output).expect("rancher workloads are parsed");
         assert_eq!(workloads.len(), 1);
         assert_eq!(workloads[0].target(), "statefulset/misp");
+        assert_eq!(workloads[0].port, None);
         assert_eq!(workloads[0].namespace.as_ref(), "ossa");
         assert!(parse_workloads("not json").is_err());
     }
@@ -789,6 +836,8 @@ mod tests {
             namespace: "ossa-soc-misp".into(),
             name: "misp".into(),
             ready: 1,
+            image: None,
+            port: None,
             desired: 1,
         };
         assert_eq!(

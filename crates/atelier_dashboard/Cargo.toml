@@ -13,8 +13,12 @@ path = "src/atelier_dashboard.rs"
 doctest = false
 
 [dependencies]
+agent_servers.workspace = true
+agent_ui.workspace = true
+db.workspace = true
 anyhow.workspace = true
 editor.workspace = true
+menu.workspace = true
 futures.workspace = true
 gpui.workspace = true
 project.workspace = true

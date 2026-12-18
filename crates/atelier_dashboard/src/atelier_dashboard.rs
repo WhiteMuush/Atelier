@@ -1,8 +1,15 @@
+mod actions;
+mod agent;
+mod agent_context;
+mod commands;
+mod form;
 mod launcher;
 mod motion;
 mod nav_bar;
 mod probes;
+mod production;
 mod security;
+mod skills;
 mod state;
 
 use editor::Editor;
@@ -10,7 +17,7 @@ use gpui::{
     Action, Anchor, AnyElement, App, AsyncWindowContext, ClickEvent, Context, Entity, EventEmitter,
     FocusHandle, Focusable, Pixels, Render, SharedString, Task, WeakEntity, Window, actions, px,
 };
-use probes::{CiRun, Container, Probe, RunState, Snapshot, kubectl_args, shell_quote};
+use probes::{CiRun, Container, Probe, RunState, Snapshot, shell_quote};
 use schemars::JsonSchema;
 use security::Severity;
 use serde::Deserialize;
@@ -37,6 +44,8 @@ actions!(
         Refresh,
         /// Opens or closes the round launcher of DevOps tools.
         ToggleLauncher,
+        /// Gives the AI agent Atelier's DevOps skills, or takes them back.
+        ToggleAgentSkills,
     ]
 );
 
@@ -49,7 +58,18 @@ pub struct OpenTool {
 }
 
 pub fn init(cx: &mut App) {
+    agent::init(cx);
     cx.observe_new(|workspace: &mut Workspace, window, cx| {
+        workspace.register_action(|_, _: &ToggleAgentSkills, window, cx| {
+            let enabled = !agent::skills_enabled(cx).unwrap_or(false);
+            agent::set_skills_enabled(enabled, cx);
+            let message = if enabled {
+                "The AI agent now gets Atelier's DevOps skills in new threads."
+            } else {
+                "The AI agent no longer gets Atelier's DevOps skills."
+            };
+            drop(window.prompt(gpui::PromptLevel::Info, message, None, &["OK"], cx));
+        });
         workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
             workspace.toggle_panel_focus::<DashboardPanel>(window, cx);
         });
@@ -65,6 +85,8 @@ pub fn init(cx: &mut App) {
         };
         let workspace_handle = cx.weak_entity();
         let state = cx.new(|cx| DevOpsState::new(workspace_handle.clone(), cx));
+        agent::register(&workspace.project().clone(), &state, cx);
+        agent::ask_about_skills(window, cx);
         let launcher = cx.new(|cx| Launcher::new(state.clone(), cx));
         let nav_bar = cx.new(|cx| NavBar::new(workspace, state, cx));
         workspace.status_bar().update(cx, |status_bar, cx| {
@@ -283,6 +305,9 @@ impl DashboardPanel {
     ) -> impl IntoElement {
         let refreshing = self.state.read(cx).refreshing;
         let title = tool.map_or("DevOps", Tool::label);
+        let context = matches!(tool, Some(Tool::Kubernetes | Tool::Helm))
+            .then(|| self.kube_context(cx))
+            .flatten();
 
         h_flex()
             .h(Tab::container_height(cx))
@@ -297,6 +322,23 @@ impl DashboardPanel {
                     .min_w_0()
                     .gap_2()
                     .child(Label::new(title).size(LabelSize::Small))
+                    .when_some(context, |this, context| {
+                        let production = production::is_production(&context);
+                        this.child(
+                            Label::new(if production {
+                                format!("{context} · production")
+                            } else {
+                                context.to_string()
+                            })
+                            .size(LabelSize::Small)
+                            .color(if production {
+                                Color::Error
+                            } else {
+                                Color::Muted
+                            })
+                            .truncate(),
+                        )
+                    })
                     .when_some(self.pending_action.clone(), |this, action| {
                         this.child(
                             LoadingLabel::new(action)
@@ -420,6 +462,10 @@ impl DashboardPanel {
             ));
         }
 
+        if let Some(image) = self.render_image_menu(engine, cx) {
+            header_actions.insert(0, image);
+        }
+
         let rows = if docker.containers.is_empty() {
             vec![message("No containers".into())]
         } else {
@@ -511,6 +557,9 @@ impl DashboardPanel {
                     .into_any_element(),
             );
         }
+        if let Some(apply) = self.render_apply_button(&kubernetes.context, cx) {
+            header_actions.push(apply);
+        }
         if kubernetes.contexts.len() > 1 {
             header_actions.push(self.render_context_menu(kubernetes, cx).into_any_element());
         }
@@ -576,30 +625,6 @@ impl DashboardPanel {
         } else {
             Color::Warning
         };
-        let logs_command = std::iter::once("kubectl".to_string())
-            .chain(
-                kubectl_args(context, workload, &["logs", "--follow", "--tail", "200"])
-                    .iter()
-                    .map(|arg| shell_quote(arg)),
-            )
-            .collect::<Vec<_>>()
-            .join(" ");
-        let actions = h_flex()
-            .child(self.terminal_button(
-                format!("workload-logs-{id}"),
-                IconName::Terminal,
-                "Follow logs",
-                logs_command,
-                cx,
-            ))
-            .child(self.command_button(
-                format!("workload-restart-{id}"),
-                IconName::RotateCw,
-                "Rollout restart",
-                "kubectl",
-                kubectl_args(context, workload, &["rollout", "restart"]),
-                cx,
-            ));
         let kind = match workload.kind {
             probes::WorkloadKind::Deployment => "",
             probes::WorkloadKind::StatefulSet => "StatefulSet, ",
@@ -610,7 +635,7 @@ impl DashboardPanel {
             workload.name.clone(),
             format!("{kind}{}/{} ready", workload.ready, workload.desired),
         )
-        .end_slot_on_hover(actions)
+        .end_slot(self.render_workload_menu(context, workload, &id, cx))
         .into_any_element()
     }
 
@@ -729,16 +754,7 @@ impl DashboardPanel {
             Some(Ok(helm)) => helm,
         };
 
-        let mut header_actions = Vec::new();
-        if helm.chart_in_project {
-            header_actions.push(self.terminal_button(
-                "helm-lint",
-                IconName::Check,
-                "Lint chart",
-                "helm lint .".into(),
-                cx,
-            ));
-        }
+        let header_actions = vec![self.render_chart_menu(helm.chart_in_project, cx)];
 
         let rows = match &helm.releases {
             Err(error) => vec![message(error.clone())],
@@ -754,28 +770,14 @@ impl DashboardPanel {
                         "failed" => Color::Error,
                         _ => Color::Warning,
                     };
-                    let actions = h_flex()
-                        .child(self.terminal_button(
-                            format!("helm-history-{name}"),
-                            IconName::Book,
-                            "History",
-                            format!("helm history {}", shell_quote(&name)),
-                            cx,
-                        ))
-                        .child(self.terminal_button(
-                            format!("helm-rollback-{name}"),
-                            IconName::Undo,
-                            "Roll back to the previous revision",
-                            format!("helm rollback {}", shell_quote(&name)),
-                            cx,
-                        ));
+                    let menu = self.render_release_menu(release, cx);
                     row(
                         format!("helm-{name}"),
                         Some(color),
                         name,
                         format!("{} · rev {}", release.chart, release.revision),
                     )
-                    .end_slot_on_hover(actions)
+                    .end_slot(menu)
                     .into_any_element()
                 })
                 .collect(),
@@ -826,6 +828,17 @@ impl DashboardPanel {
                     };
                     let target = finding.target.clone();
                     let line = finding.line;
+                    let sent = finding.clone();
+                    let send = IconButton::new(
+                        SharedString::from(format!("atelier-security-agent-{index}")),
+                        IconName::Sparkle,
+                    )
+                    .icon_size(IconSize::Small)
+                    .icon_color(Color::Muted)
+                    .tooltip(Tooltip::text("Send to the agent"))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.send_finding(&sent, window, cx);
+                    }));
                     row(
                         format!("atelier-security-{index}"),
                         Some(color),
@@ -835,6 +848,7 @@ impl DashboardPanel {
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.open_finding(target.clone(), line, window, cx);
                     }))
+                    .end_slot(send)
                     .into_any_element()
                 })
                 .collect(),

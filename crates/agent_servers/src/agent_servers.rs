@@ -28,6 +28,18 @@ pub use acp::{
     GEMINI_TERMINAL_AUTH_METHOD_ID, v2_terminal_client_builder,
 };
 
+/// Instructions an embedding editor adds to the agent's own at every new session, sent as the
+/// ACP `systemPrompt` (mode `append`) to agents that advertise `sessionCapabilities.systemPrompt`.
+#[derive(Clone)]
+pub struct SessionInstructions(pub Arc<dyn Fn(&Entity<Project>, &App) -> Option<String>>);
+
+impl gpui::Global for SessionInstructions {}
+
+pub(crate) fn session_instructions(project: &Entity<Project>, cx: &App) -> Option<String> {
+    let provider = cx.try_global::<SessionInstructions>()?;
+    (provider.0)(project, cx).filter(|text| !text.trim().is_empty())
+}
+
 pub struct AgentServerDelegate {
     store: Entity<AgentServerStore>,
     new_version_available: Option<watch::Sender<Option<String>>>,

@@ -1407,6 +1407,17 @@ impl AgentConnection for AcpV2Connection {
         let mut request = acp::NewSessionRequest::new(context.cwd.clone())
             .additional_directories(context.additional_directories.clone())
             .mcp_servers(context.mcp_servers.clone());
+        let supports_instructions = self
+            .initialize_response
+            .capabilities
+            .session
+            .as_ref()
+            .is_some_and(|session| session.system_prompt.is_some());
+        if supports_instructions
+            && let Some(instructions) = crate::session_instructions(&project, cx)
+        {
+            request = request.system_prompt(acp::SystemPrompt::new(vec![instructions.into()]));
+        }
         if self.supports_initial_config_options(cx) {
             // `apply_new_session_defaults` still runs after creation, so defaults the agent
             // ignored here (for example, ones that depend on another option) get another chance.

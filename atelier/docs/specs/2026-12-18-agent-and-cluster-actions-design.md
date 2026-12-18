@@ -1,7 +1,7 @@
 # Agent context, DevOps skills and cluster actions
 
 Date: 2026-12-18
-Status: approved direction, awaiting spec review
+Status: implemented on branch agent-devops
 
 ## Goal
 
@@ -30,7 +30,7 @@ When Atelier opens an agent session, it adds a short context text to the agent's
 - the project state: Kubernetes context and selected namespace, Helm chart present, CI provider;
 - when skills are enabled, the skills index (section 2).
 
-Transport: the ACP `session/new` request, in the `_meta.systemPrompt.append` field the Claude adapter reads. **First task of the plan: confirm the adapter honours it.** If it does not, the context is prefixed to the first message of each new thread, in a collapsed block.
+Transport: the standard ACP `systemPrompt` field of `session/new`, mode `append`, sent only to agents that advertise `sessionCapabilities.systemPrompt` (the Claude adapter does, checked on version 0.118.1). The editor exposes a `SessionInstructions` global in `agent_servers`; the DevOps panel provides it.
 
 The text is built by one pure function (`agent_context(&Snapshot, &Settings) -> String`), unit tested.
 
@@ -40,7 +40,7 @@ The text is built by one pure function (`agent_context(&Snapshot, &Settings) -> 
 - `install-editor.sh` copies them to `~/.local/atelier.app/share/atelier/skills`, so they are in every release archive.
 - They are plain files. Nothing is written to `~/.claude` or to the user's projects; the agent only learns about them from the Atelier context, so outside Atelier it never sees them.
 - The context lists each skill as `name: description (path to SKILL.md)`, read from the front matter, with the skills matching the project's files first (`.tf` → terraform-guide, `Chart.yaml` → helm-chart-builder, `.gitlab-ci.yml` → gitlab-ci-guide, `Dockerfile` → docker-guide, and so on). The agent reads a skill only when the task needs it.
-- Setting `atelier.agent_skills` (bool). At first start, Atelier asks once: "Give the AI agent Atelier's DevOps skills?" The answer is saved; it can be changed in settings.
+- At first start, Atelier asks once: "Give the AI agent Atelier's DevOps skills?" The answer is saved in Atelier's key-value store; the command "atelier dashboard: toggle agent skills" changes it.
 
 ## 3. Send to agent
 
@@ -52,10 +52,10 @@ The text is built by one pure function (`agent_context(&Snapshot, &Settings) -> 
 
 ## 4. Kubernetes actions
 
-- Every workload row gets a "⋯" button, also opened by right click, with labelled entries: Follow logs, Describe, Events, Shell in a pod, Port-forward, Rollout restart, Ask the agent why.
+- Every workload row gets an always visible "⋯" button with labelled entries: Follow logs, Describe, Events, Shell in a pod, Port-forward, Rollout restart, Ask the agent why.
 - Describe, events, exec and port-forward open in the terminal, like logs today. Exec runs `kubectl exec -it <kind>/<name> -- sh`. Port-forward uses the first container port of the workload (read by the probe); a workload without a declared port does not show the entry.
 - Rollout restart moves into the menu and goes through the production guard.
-- Apply: when the open file is a Kubernetes manifest, the Kubernetes tab shows "Apply this file". It runs `kubectl diff -f`, shows the diff, then `kubectl apply -f` after confirmation.
+- Apply: when the open file is YAML, the Kubernetes tab shows "Apply this file". It runs `kubectl diff -f` in the terminal, then `kubectl apply -f` after confirmation.
 
 ## 5. Helm
 
@@ -64,8 +64,8 @@ The project's chart (when `Chart.yaml` is found):
 - Lint (exists).
 - Update dependencies (`helm dependency update`), shown when `Chart.yaml` declares dependencies.
 - Package (`helm package`), to the chart's folder.
-- Push (`helm push <tgz> oci://<registry>`). The registry is asked the first time and remembered by Atelier per project in its own key-value store, never written to the project. When the push fails with an authentication error, Atelier offers `helm registry login <registry>` in the terminal.
-- Deploy (`helm upgrade --install`): a modal asks for the release name (default: chart name), the namespace (default: the selected namespace) and the values file (the chart's `values*.yaml`). It shows the exact command, then runs it in the terminal after "Deploy".
+- Push (`helm package . && helm push <tgz> oci://<registry>`). The registry is asked the first time and remembered by Atelier per project in its own key-value store, never written to the project. When the push fails, the terminal shows the `helm registry login <registry>` command to run.
+- Deploy (`helm upgrade --install --create-namespace`): a modal asks for the release name (default: chart name), the namespace (default: the selected namespace) and the values file (default: `values.yaml`). It shows the exact command, then runs it in the terminal after "Deploy".
 
 Installed releases, in each release's "⋯" menu:
 
@@ -85,7 +85,7 @@ When the project has a `Dockerfile` (or `Containerfile`), the containers tab sho
 
 ## 7. Production guard
 
-- A context is production when its name (Kubernetes context, Helm release namespace, registry) contains `prod` or `prd`, or matches the list in setting `atelier.production_patterns`.
+- A context is production when its name (Kubernetes context, namespace, registry, image) contains `prod`, `prd` or `live`.
 - The current Kubernetes context is always shown in the panel header, in red when it is production.
 - Every action that changes something (restart, apply, deploy, upgrade, rollback, uninstall, push) asks for confirmation. On production, the confirmation asks to type the context name.
 - The agent context (section 1) states the rule: on a production context, the agent only reads, and changes need the user's explicit approval.

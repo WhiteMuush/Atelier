@@ -432,6 +432,8 @@ mod tests {
             name: name.to_string().into(),
             ready,
             desired,
+            image: None,
+            port: None,
         }
     }
 

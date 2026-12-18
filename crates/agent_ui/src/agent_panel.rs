@@ -4541,6 +4541,30 @@ impl AgentPanel {
         });
     }
 
+    /// Atelier: opens a new thread whose message box holds `prompt`, written by the editor
+    /// itself (not an external source), for the user to read and send.
+    pub fn new_agent_thread_with_prompt(
+        &mut self,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.external_thread(
+            None,
+            None,
+            None,
+            None,
+            Some(AgentInitialContent::ContentBlock {
+                blocks: vec![prompt.into()],
+                auto_submit: false,
+            }),
+            true,
+            AgentThreadSource::AgentPanel,
+            window,
+            cx,
+        );
+    }
+
     pub fn new_agent_thread_with_external_source_prompt(
         &mut self,
         external_source_prompt: Option<ExternalSourcePrompt>,

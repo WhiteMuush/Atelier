@@ -1304,10 +1304,14 @@ dependencies = [
 name = "atelier_dashboard"
 version = "0.1.0"
 dependencies = [
+ "agent_servers",
+ "agent_ui",
  "anyhow",
+ "db",
  "editor",
  "futures 0.3.34",
  "gpui",
+ "menu",
  "project",
  "schemars 1.0.4",
  "serde",

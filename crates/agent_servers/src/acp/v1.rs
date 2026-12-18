@@ -1431,11 +1431,21 @@ impl AgentConnection for AcpConnection {
         let name = self.id.0.clone();
         let mcp_servers = self.mcp_servers_for_project(&project, cx);
         let sends_initial_config_options = self.agent_supports_initial_config_options(cx);
+        let instructions = self
+            .agent_capabilities
+            .session_capabilities
+            .system_prompt
+            .is_some()
+            .then(|| crate::session_instructions(&project, cx))
+            .flatten();
 
         cx.spawn(async move |cx| {
             let (response_sender, response_received) = futures::channel::oneshot::channel();
             let (registered, registration_finished) = futures::channel::oneshot::channel();
             let mut request = directories.into_new_session_request(mcp_servers);
+            if let Some(instructions) = instructions {
+                request = request.system_prompt(acp::SystemPrompt::new(vec![instructions.into()]));
+            }
             if sends_initial_config_options {
                 // The default-application pass below still runs, so defaults the agent ignored
                 // here (for example, ones that depend on another option) get another chance.

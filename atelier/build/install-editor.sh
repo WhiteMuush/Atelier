@@ -23,6 +23,9 @@ install_bundle() {
     install -m 755 "${RELEASE_DIR}/atelier" "${APP_DIR}/libexec/atelier-editor"
     install -m 644 "${REPO_DIR}/atelier/assets/icon-512.png" "${APP_DIR}/share/icons/hicolor/512x512/apps/atelier.png"
     install -m 644 "${REPO_DIR}/atelier/assets/icon-1024.png" "${APP_DIR}/share/icons/hicolor/1024x1024/apps/atelier.png"
+    rm -rf "${APP_DIR}/share/atelier/skills"
+    mkdir -p "${APP_DIR}/share/atelier"
+    cp -r "${REPO_DIR}/atelier/skills" "${APP_DIR}/share/atelier/skills"
 }
 
 install_entry_points() {
