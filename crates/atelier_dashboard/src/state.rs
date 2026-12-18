@@ -8,7 +8,7 @@ use util::ResultExt as _;
 use workspace::Workspace;
 
 use crate::{
-    probes::{self, RunState, Snapshot},
+    probes::{self, Kubernetes, RunState, Snapshot},
     security::{self, Finding, Severity},
 };
 
@@ -126,12 +126,12 @@ pub fn summary(snapshot: &Snapshot, tool: Tool) -> Option<ToolSummary> {
         },
         Tool::Kubernetes => match snapshot.kubernetes.as_ref()? {
             Err(_) => Some(error),
-            Ok(kubernetes) => match &kubernetes.deployments {
+            Ok(kubernetes) => match &kubernetes.workloads {
                 Err(_) => Some(error),
-                Ok(deployments) => {
-                    let not_ready = deployments
+                Ok(workloads) => {
+                    let not_ready = workloads
                         .iter()
-                        .filter(|deployment| deployment.ready < deployment.desired)
+                        .filter(|workload| !workload.is_ready())
                         .count();
                     Some(if not_ready == 0 {
                         ToolSummary::new(Health::Success)
@@ -201,12 +201,39 @@ pub fn security_summary(
     })
 }
 
+/// Namespaces that hold at least one workload, sorted and without duplicates.
+pub fn namespaces(kubernetes: &Kubernetes) -> Vec<SharedString> {
+    let Ok(workloads) = &kubernetes.workloads else {
+        return Vec::new();
+    };
+    let mut namespaces: Vec<SharedString> = workloads
+        .iter()
+        .map(|workload| workload.namespace.clone())
+        .collect();
+    namespaces.sort_by(|left, right| left.as_ref().cmp(right.as_ref()));
+    namespaces.dedup();
+    namespaces
+}
+
+/// The filter, or `None` (every namespace) when the filtered namespace is gone, as after a context switch.
+pub fn effective_namespace(
+    kubernetes: &Kubernetes,
+    filter: Option<&SharedString>,
+) -> Option<SharedString> {
+    let filter = filter?;
+    namespaces(kubernetes)
+        .into_iter()
+        .find(|namespace| namespace == filter)
+}
+
 /// Shared by the navigation bar and the DevOps panel of one workspace.
 pub struct DevOpsState {
     workspace: WeakEntity<Workspace>,
     pub snapshot: Option<Arc<Snapshot>>,
     pub refreshing: bool,
     pub active_tool: Tool,
+    /// `None` shows every namespace.
+    pub kubernetes_namespace: Option<SharedString>,
     trivy_installed: bool,
     pub security: Option<Result<Vec<Finding>, SharedString>>,
     pub scanning: bool,
@@ -232,6 +259,7 @@ impl DevOpsState {
             snapshot: None,
             refreshing: false,
             active_tool: Tool::default(),
+            kubernetes_namespace: None,
             trivy_installed: which::which("trivy").is_ok(),
             security: None,
             scanning: false,
@@ -318,6 +346,7 @@ impl DevOpsState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::probes::{Workload, WorkloadKind};
 
     fn finding(severity: Severity) -> Finding {
         Finding {
@@ -394,6 +423,65 @@ mod tests {
         let docker = summary(&snapshot, Tool::Docker).expect("docker is relevant");
         assert_eq!(docker.health, Health::Warning);
         assert_eq!(docker.count.as_deref(), Some("1/2"));
+    }
+
+    fn workload(namespace: &str, name: &str, ready: u32, desired: u32) -> Workload {
+        Workload {
+            kind: WorkloadKind::Deployment,
+            namespace: namespace.to_string().into(),
+            name: name.to_string().into(),
+            ready,
+            desired,
+        }
+    }
+
+    fn kubernetes(workloads: Result<Vec<Workload>, SharedString>) -> Snapshot {
+        Snapshot {
+            kubernetes: Some(Ok(Kubernetes {
+                context: "prod".into(),
+                contexts: Vec::new(),
+                workloads,
+            })),
+            ..Snapshot::default()
+        }
+    }
+
+    #[test]
+    fn kubernetes_counts_workloads_not_ready_in_every_namespace() {
+        let snapshot = kubernetes(Ok(vec![
+            workload("web", "api", 1, 2),
+            workload("data", "db", 0, 1),
+            workload("data", "cache", 1, 1),
+        ]));
+        let kubernetes_summary =
+            summary(&snapshot, Tool::Kubernetes).expect("kubernetes is relevant");
+        assert_eq!(kubernetes_summary.health, Health::Warning);
+        assert_eq!(kubernetes_summary.count.as_deref(), Some("2"));
+
+        let unreachable = kubernetes(Err("connection refused".into()));
+        assert_eq!(
+            summary(&unreachable, Tool::Kubernetes).map(|summary| summary.health),
+            Some(Health::Error)
+        );
+    }
+
+    #[test]
+    fn namespace_filter_falls_back_to_every_namespace() {
+        let snapshot = kubernetes(Ok(vec![
+            workload("web", "api", 1, 1),
+            workload("data", "db", 1, 1),
+            workload("web", "front", 1, 1),
+        ]));
+        let Some(Ok(kubernetes)) = snapshot.kubernetes.as_ref() else {
+            panic!("the snapshot has kubernetes");
+        };
+        assert_eq!(namespaces(kubernetes), vec!["data", "web"]);
+        assert_eq!(
+            effective_namespace(kubernetes, Some(&"web".into())),
+            Some("web".into())
+        );
+        assert_eq!(effective_namespace(kubernetes, Some(&"gone".into())), None);
+        assert_eq!(effective_namespace(kubernetes, None), None);
     }
 
     #[test]

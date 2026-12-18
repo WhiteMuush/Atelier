@@ -1,3 +1,5 @@
+> [!IMPORTANT]
+> Remove this line to confirm you've reviewed this PR before submitting.
 <img src="atelier/assets/logo.svg" width="80" align="left" alt="Atelier logo" />
 
 ### Atelier

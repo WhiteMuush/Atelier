@@ -10,7 +10,7 @@ use gpui::{
     Action, Anchor, AnyElement, App, AsyncWindowContext, ClickEvent, Context, Entity, EventEmitter,
     FocusHandle, Focusable, Pixels, Render, SharedString, Task, WeakEntity, Window, actions, px,
 };
-use probes::{CiRun, Container, Probe, RunState, Snapshot, shell_quote};
+use probes::{CiRun, Container, Probe, RunState, Snapshot, kubectl_args, shell_quote};
 use schemars::JsonSchema;
 use security::Severity;
 use serde::Deserialize;
@@ -498,73 +498,167 @@ impl DashboardPanel {
             Some(Err(error)) => return (Vec::new(), vec![message(error.clone())]),
             Some(Ok(kubernetes)) => kubernetes,
         };
+        let namespaces = state::namespaces(kubernetes);
+        let filter = state::effective_namespace(
+            kubernetes,
+            self.state.read(cx).kubernetes_namespace.as_ref(),
+        );
 
         let mut header_actions = Vec::new();
+        if namespaces.len() > 1 {
+            header_actions.push(
+                self.render_namespace_menu(namespaces.clone(), filter.clone())
+                    .into_any_element(),
+            );
+        }
         if kubernetes.contexts.len() > 1 {
             header_actions.push(self.render_context_menu(kubernetes, cx).into_any_element());
         }
 
+        let scope = match (&filter, namespaces.as_slice()) {
+            (Some(namespace), _) | (None, [namespace]) => namespace.to_string(),
+            (None, namespaces) => format!("{} namespaces", namespaces.len()),
+        };
         let mut rows = vec![
             row(
                 "kubernetes-context",
                 None,
                 kubernetes.context.clone(),
-                kubernetes.namespace.clone(),
+                scope,
             )
             .into_any_element(),
         ];
-        match &kubernetes.deployments {
-            Err(error) => rows.push(message(error.clone())),
-            Ok(deployments) if deployments.is_empty() => {
-                rows.push(message("No deployments in this namespace".into()))
+        let workloads = match &kubernetes.workloads {
+            Err(error) => {
+                rows.push(message(error.clone()));
+                return (header_actions, rows);
             }
-            Ok(deployments) => {
-                for deployment in deployments {
-                    let name = deployment.name.to_string();
-                    let color = if deployment.desired == 0 {
-                        Color::Muted
-                    } else if deployment.ready >= deployment.desired {
-                        Color::Success
-                    } else {
-                        Color::Warning
-                    };
-                    let actions = h_flex()
-                        .child(self.terminal_button(
-                            format!("deployment-logs-{name}"),
-                            IconName::Terminal,
-                            "Follow logs",
-                            format!(
-                                "kubectl logs --follow --tail 200 deployment/{}",
-                                shell_quote(&name)
-                            ),
-                            cx,
-                        ))
-                        .child(self.command_button(
-                            format!("deployment-restart-{name}"),
-                            IconName::RotateCw,
-                            "Rollout restart",
-                            "kubectl",
-                            vec![
-                                "rollout".into(),
-                                "restart".into(),
-                                format!("deployment/{name}"),
-                            ],
-                            cx,
-                        ));
-                    rows.push(
-                        row(
-                            format!("deployment-{name}"),
-                            Some(color),
-                            deployment.name.clone(),
-                            format!("{}/{} ready", deployment.ready, deployment.desired),
-                        )
-                        .end_slot_on_hover(actions)
-                        .into_any_element(),
-                    );
-                }
+            Ok(workloads) => workloads,
+        };
+        if workloads.is_empty() {
+            rows.push(message(
+                "No Deployment or StatefulSet in reachable namespaces".into(),
+            ));
+            return (header_actions, rows);
+        }
+
+        let mut current_namespace: Option<&SharedString> = None;
+        for workload in workloads.iter().filter(|workload| {
+            filter
+                .as_ref()
+                .is_none_or(|namespace| &workload.namespace == namespace)
+        }) {
+            if current_namespace != Some(&workload.namespace) {
+                current_namespace = Some(&workload.namespace);
+                rows.push(namespace_heading(workload.namespace.clone()));
             }
+            rows.push(self.render_workload(&kubernetes.context, workload, cx));
         }
         (header_actions, rows)
+    }
+
+    fn render_workload(
+        &self,
+        context: &SharedString,
+        workload: &probes::Workload,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = format!(
+            "{}-{}-{}",
+            workload.namespace,
+            workload.kind.resource(),
+            workload.name
+        );
+        let color = if workload.desired == 0 {
+            Color::Muted
+        } else if workload.is_ready() {
+            Color::Success
+        } else {
+            Color::Warning
+        };
+        let logs_command = std::iter::once("kubectl".to_string())
+            .chain(
+                kubectl_args(context, workload, &["logs", "--follow", "--tail", "200"])
+                    .iter()
+                    .map(|arg| shell_quote(arg)),
+            )
+            .collect::<Vec<_>>()
+            .join(" ");
+        let actions = h_flex()
+            .child(self.terminal_button(
+                format!("workload-logs-{id}"),
+                IconName::Terminal,
+                "Follow logs",
+                logs_command,
+                cx,
+            ))
+            .child(self.command_button(
+                format!("workload-restart-{id}"),
+                IconName::RotateCw,
+                "Rollout restart",
+                "kubectl",
+                kubectl_args(context, workload, &["rollout", "restart"]),
+                cx,
+            ));
+        let kind = match workload.kind {
+            probes::WorkloadKind::Deployment => "",
+            probes::WorkloadKind::StatefulSet => "StatefulSet, ",
+        };
+        row(
+            format!("workload-{id}"),
+            Some(color),
+            workload.name.clone(),
+            format!("{kind}{}/{} ready", workload.ready, workload.desired),
+        )
+        .end_slot_on_hover(actions)
+        .into_any_element()
+    }
+
+    fn render_namespace_menu(
+        &self,
+        namespaces: Vec<SharedString>,
+        filter: Option<SharedString>,
+    ) -> impl IntoElement {
+        let state = self.state.downgrade();
+        PopoverMenu::new("kubernetes-namespace-menu")
+            .trigger_with_tooltip(
+                IconButton::new("kubernetes-namespace-trigger", IconName::Filter)
+                    .icon_size(IconSize::Small)
+                    .icon_color(if filter.is_some() {
+                        Color::Accent
+                    } else {
+                        Color::Muted
+                    }),
+                Tooltip::text("Filter namespace"),
+            )
+            .anchor(Anchor::TopRight)
+            .menu(move |window, cx| {
+                let state = state.clone();
+                let namespaces = namespaces.clone();
+                let filter = filter.clone();
+                Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                    let entries = std::iter::once(None).chain(namespaces.into_iter().map(Some));
+                    entries.fold(menu, |menu, namespace: Option<SharedString>| {
+                        let state = state.clone();
+                        let toggled = namespace == filter;
+                        let label = namespace.clone().unwrap_or_else(|| "All namespaces".into());
+                        menu.toggleable_entry(
+                            label,
+                            toggled,
+                            IconPosition::Start,
+                            None,
+                            move |_, cx| {
+                                state
+                                    .update(cx, |state, cx| {
+                                        state.kubernetes_namespace = namespace.clone();
+                                        cx.notify();
+                                    })
+                                    .log_err();
+                            },
+                        )
+                    })
+                }))
+            })
     }
 
     fn render_context_menu(
@@ -601,6 +695,9 @@ impl DashboardPanel {
                             move |_, cx| {
                                 panel
                                     .update(cx, |panel, cx| {
+                                        panel.state.update(cx, |state, _| {
+                                            state.kubernetes_namespace = None;
+                                        });
                                         panel.run_command(
                                             format!("use-context {name}"),
                                             "kubectl",
@@ -858,6 +955,19 @@ fn row(
                         .truncate(),
                 ),
         )
+}
+
+fn namespace_heading(namespace: SharedString) -> AnyElement {
+    h_flex()
+        .px_2()
+        .pt_1()
+        .child(
+            Label::new(namespace)
+                .size(LabelSize::XSmall)
+                .color(Color::Muted)
+                .truncate(),
+        )
+        .into_any_element()
 }
 
 fn message(text: SharedString) -> AnyElement {

@@ -75,15 +75,55 @@ impl Container {
 
 pub struct Kubernetes {
     pub context: SharedString,
-    pub namespace: SharedString,
     pub contexts: Vec<SharedString>,
-    pub deployments: Result<Vec<Deployment>, SharedString>,
+    /// Sorted by namespace, then name.
+    pub workloads: Result<Vec<Workload>, SharedString>,
 }
 
-pub struct Deployment {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkloadKind {
+    Deployment,
+    StatefulSet,
+}
+
+impl WorkloadKind {
+    pub fn resource(self) -> &'static str {
+        match self {
+            WorkloadKind::Deployment => "deployment",
+            WorkloadKind::StatefulSet => "statefulset",
+        }
+    }
+}
+
+pub struct Workload {
+    pub kind: WorkloadKind,
+    pub namespace: SharedString,
     pub name: SharedString,
     pub ready: u32,
     pub desired: u32,
+}
+
+impl Workload {
+    pub fn target(&self) -> String {
+        format!("{}/{}", self.kind.resource(), self.name)
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready >= self.desired
+    }
+}
+
+/// Arguments that run `command` on one workload, whatever the current context and namespace.
+pub fn kubectl_args(context: &str, workload: &Workload, command: &[&str]) -> Vec<String> {
+    let mut args = vec![
+        "--context".to_string(),
+        context.to_string(),
+        "--namespace".to_string(),
+        workload.namespace.to_string(),
+    ];
+    args.extend(command.iter().map(|part| part.to_string()));
+    args.push(workload.target());
+    args
 }
 
 pub struct Terraform {
@@ -189,13 +229,30 @@ pub async fn run_with_timeout(
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let message = stderr
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .unwrap_or("command failed");
-        Err(anyhow!("{message}"))
+        Err(anyhow!("{}", error_message(&stderr)))
     }
+}
+
+/// The first line of `stderr` meant for a person.
+fn error_message(stderr: &str) -> &str {
+    let mut lines = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let first = lines.clone().next();
+    // kubectl prefixes the real message with klog lines like `E1218 10:41:49.954314 35176 memcache.go:381] ...`.
+    lines
+        .find(|line| !is_klog_line(line))
+        .or(first)
+        .unwrap_or("command failed")
+}
+
+fn is_klog_line(line: &str) -> bool {
+    let mut chars = line.chars();
+    matches!(chars.next(), Some('I' | 'W' | 'E' | 'F'))
+        && chars.by_ref().take(4).filter(char::is_ascii_digit).count() == 4
+        && chars.next() == Some(' ')
+        && line.contains("] ")
 }
 
 fn installed(program: &str) -> bool {
@@ -305,19 +362,15 @@ async fn probe_kubernetes(executor: &BackgroundExecutor, root: &Path) -> Probe<K
     }
     let context = run(executor, root, "kubectl", &["config", "current-context"])
         .await
-        .ok()?;
-    let (namespace, contexts, deployments) = futures::join!(
+        .ok()?
+        .trim()
+        .to_string();
+    let (config, contexts) = futures::join!(
         run(
             executor,
             root,
             "kubectl",
-            &[
-                "config",
-                "view",
-                "--minify",
-                "--output",
-                "jsonpath={..namespace}"
-            ],
+            &["config", "view", "--minify", "--output", "json"],
         ),
         run(
             executor,
@@ -325,24 +378,10 @@ async fn probe_kubernetes(executor: &BackgroundExecutor, root: &Path) -> Probe<K
             "kubectl",
             &["config", "get-contexts", "--output", "name"],
         ),
-        run(
-            executor,
-            root,
-            "kubectl",
-            &[
-                "get",
-                "deployments",
-                "--output",
-                "json",
-                "--request-timeout=5s",
-            ],
-        ),
     );
-    let namespace = namespace
-        .ok()
-        .map(|namespace| namespace.trim().to_string())
-        .filter(|namespace| !namespace.is_empty())
-        .unwrap_or_else(|| "default".to_string());
+    let config = config
+        .and_then(|output| parse_minified_config(&output))
+        .unwrap_or_default();
     let contexts = contexts
         .map(|contexts| {
             contexts
@@ -352,23 +391,175 @@ async fn probe_kubernetes(executor: &BackgroundExecutor, root: &Path) -> Probe<K
                 .collect()
         })
         .unwrap_or_default();
+    let workloads = list_workloads(executor, root, &context, &config)
+        .await
+        .map_err(|error| {
+            let message = format!("{error:#}");
+            match unreachable_hint(&context, &message) {
+                Some(hint) => SharedString::from(format!("{message}. {hint}")),
+                None => SharedString::from(message),
+            }
+        });
     Some(Ok(Kubernetes {
-        context: context.trim().to_string().into(),
-        namespace: namespace.into(),
+        context: context.into(),
         contexts,
-        deployments: deployments
-            .and_then(|output| parse_deployments(&output))
-            .map_err(to_shared),
+        workloads,
     }))
 }
 
-fn parse_deployments(output: &str) -> Result<Vec<Deployment>> {
+/// At most two requests to the cluster, however many namespaces it has.
+async fn list_workloads(
+    executor: &BackgroundExecutor,
+    root: &Path,
+    context: &str,
+    config: &ContextConfig,
+) -> Result<Vec<Workload>> {
+    // The context is pinned so a switch during the refresh cannot mix two clusters.
+    let kubectl = |args: &[&str]| -> Vec<String> {
+        ["--context", context, "--request-timeout=5s"]
+            .iter()
+            .chain(args)
+            .map(|arg| arg.to_string())
+            .collect()
+    };
+    let mut workloads = if config.server.as_deref().is_some_and(is_rancher_proxy) {
+        // Rancher refuses cluster-wide listing to most users, but its own API returns
+        // every namespace the user is allowed in.
+        let deployments_args = kubectl(&["get", "--raw", "/v1/apps.deployments"]);
+        let statefulsets_args = kubectl(&["get", "--raw", "/v1/apps.statefulsets"]);
+        let (deployments, statefulsets) = futures::join!(
+            run(executor, root, "kubectl", &deployments_args),
+            run(executor, root, "kubectl", &statefulsets_args),
+        );
+        let mut workloads = parse_workloads(&deployments?)?;
+        workloads.extend(parse_workloads(&statefulsets?)?);
+        workloads
+    } else {
+        let all_namespaces = run(
+            executor,
+            root,
+            "kubectl",
+            &kubectl(&[
+                "get",
+                "deployments,statefulsets",
+                "--all-namespaces",
+                "--output",
+                "json",
+            ]),
+        )
+        .await;
+        match all_namespaces {
+            Ok(output) => parse_workloads(&output)?,
+            Err(error) if is_forbidden(&format!("{error:#}")) => {
+                let namespace = config.namespace.as_deref().unwrap_or("default");
+                let output = run(
+                    executor,
+                    root,
+                    "kubectl",
+                    &kubectl(&[
+                        "get",
+                        "deployments,statefulsets",
+                        "--namespace",
+                        namespace,
+                        "--output",
+                        "json",
+                    ]),
+                )
+                .await?;
+                parse_workloads(&output)?
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    workloads.sort_by(|left, right| {
+        (
+            left.namespace.as_ref(),
+            left.name.as_ref(),
+            left.kind.resource(),
+        )
+            .cmp(&(
+                right.namespace.as_ref(),
+                right.name.as_ref(),
+                right.kind.resource(),
+            ))
+    });
+    Ok(workloads)
+}
+
+#[derive(Default)]
+struct ContextConfig {
+    namespace: Option<String>,
+    server: Option<String>,
+}
+
+/// Reads `kubectl config view --minify --output json`: only the current context is left in it.
+fn parse_minified_config(output: &str) -> Result<ContextConfig> {
+    #[derive(Deserialize)]
+    struct Config {
+        #[serde(default)]
+        clusters: Vec<NamedCluster>,
+        #[serde(default)]
+        contexts: Vec<NamedContext>,
+    }
+    #[derive(Deserialize)]
+    struct NamedCluster {
+        cluster: Cluster,
+    }
+    #[derive(Deserialize)]
+    struct Cluster {
+        server: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct NamedContext {
+        context: ContextEntry,
+    }
+    #[derive(Deserialize)]
+    struct ContextEntry {
+        namespace: Option<String>,
+    }
+
+    let config: Config = serde_json::from_str(output)?;
+    Ok(ContextConfig {
+        namespace: config
+            .contexts
+            .into_iter()
+            .next()
+            .and_then(|entry| entry.context.namespace)
+            .filter(|namespace| !namespace.is_empty()),
+        server: config
+            .clusters
+            .into_iter()
+            .next()
+            .and_then(|entry| entry.cluster.server),
+    })
+}
+
+/// Rancher serves every cluster it manages under `/k8s/clusters/<id>`.
+fn is_rancher_proxy(server: &str) -> bool {
+    server.contains("/k8s/clusters/")
+}
+
+fn is_forbidden(message: &str) -> bool {
+    message.contains("(Forbidden)") || message.contains(" is forbidden: ")
+}
+
+fn unreachable_hint(context: &str, message: &str) -> Option<String> {
+    let cluster = context.strip_prefix("kind-")?;
+    message.contains("refused").then(|| {
+        format!("Is the kind cluster running? Start its {cluster}-control-plane container")
+    })
+}
+
+/// Reads a kubectl list (`items`) or a Rancher collection (`data`); other kinds are skipped.
+fn parse_workloads(output: &str) -> Result<Vec<Workload>> {
     #[derive(Deserialize)]
     struct List {
+        #[serde(alias = "data")]
         items: Vec<Item>,
     }
     #[derive(Deserialize)]
     struct Item {
+        kind: String,
         metadata: Metadata,
         #[serde(default)]
         spec: Spec,
@@ -378,6 +569,8 @@ fn parse_deployments(output: &str) -> Result<Vec<Deployment>> {
     #[derive(Deserialize)]
     struct Metadata {
         name: String,
+        #[serde(default)]
+        namespace: String,
     }
     #[derive(Deserialize, Default)]
     struct Spec {
@@ -393,10 +586,19 @@ fn parse_deployments(output: &str) -> Result<Vec<Deployment>> {
     Ok(list
         .items
         .into_iter()
-        .map(|item| Deployment {
-            name: item.metadata.name.into(),
-            ready: item.status.ready_replicas.unwrap_or(0),
-            desired: item.spec.replicas.unwrap_or(1),
+        .filter_map(|item| {
+            let kind = match item.kind.as_str() {
+                "Deployment" => WorkloadKind::Deployment,
+                "StatefulSet" => WorkloadKind::StatefulSet,
+                _ => return None,
+            };
+            Some(Workload {
+                kind,
+                namespace: item.metadata.namespace.into(),
+                name: item.metadata.name.into(),
+                ready: item.status.ready_replicas.unwrap_or(0),
+                desired: item.spec.replicas.unwrap_or(1),
+            })
         })
         .collect())
 }
@@ -513,11 +715,112 @@ mod tests {
     }
 
     #[test]
-    fn parses_deployments() {
-        let output = r#"{"items":[{"metadata":{"name":"api"},"spec":{"replicas":3},"status":{"readyReplicas":2}},{"metadata":{"name":"idle"},"spec":{"replicas":0},"status":{}}]}"#;
-        let deployments = parse_deployments(output).expect("deployments are parsed");
-        assert_eq!((deployments[0].ready, deployments[0].desired), (2, 3));
-        assert_eq!((deployments[1].ready, deployments[1].desired), (0, 0));
+    fn parses_kubectl_workloads() {
+        let output = r#"{"kind":"List","items":[
+            {"kind":"Deployment","metadata":{"name":"api","namespace":"web"},"spec":{"replicas":3},"status":{"readyReplicas":2}},
+            {"kind":"StatefulSet","metadata":{"name":"db","namespace":"data"},"spec":{"replicas":1},"status":{"readyReplicas":1}},
+            {"kind":"Deployment","metadata":{"name":"idle","namespace":"web"},"spec":{"replicas":0},"status":{}},
+            {"kind":"DaemonSet","metadata":{"name":"agent","namespace":"web"},"spec":{},"status":{}}
+        ]}"#;
+        let workloads = parse_workloads(output).expect("workloads are parsed");
+        let summary: Vec<_> = workloads
+            .iter()
+            .map(|workload| {
+                (
+                    workload.kind,
+                    workload.namespace.as_ref(),
+                    workload.name.as_ref(),
+                    workload.ready,
+                    workload.desired,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (WorkloadKind::Deployment, "web", "api", 2, 3),
+                (WorkloadKind::StatefulSet, "data", "db", 1, 1),
+                (WorkloadKind::Deployment, "web", "idle", 0, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_rancher_workloads() {
+        let output = r#"{"type":"collection","data":[
+            {"id":"ossa/misp","type":"apps.statefulset","kind":"StatefulSet","metadata":{"name":"misp","namespace":"ossa"},"spec":{"replicas":1},"status":{"readyReplicas":1}}
+        ]}"#;
+        let workloads = parse_workloads(output).expect("rancher workloads are parsed");
+        assert_eq!(workloads.len(), 1);
+        assert_eq!(workloads[0].target(), "statefulset/misp");
+        assert_eq!(workloads[0].namespace.as_ref(), "ossa");
+        assert!(parse_workloads("not json").is_err());
+    }
+
+    #[test]
+    fn reads_the_context_namespace_and_server() {
+        let output = r#"{"kind":"Config","clusters":[{"name":"prod","cluster":{"server":"https://rancher.example/k8s/clusters/c-abc"}}],"contexts":[{"name":"prod","context":{"cluster":"prod","namespace":"ossa"}}]}"#;
+        let config = parse_minified_config(output).expect("config is parsed");
+        assert_eq!(config.namespace.as_deref(), Some("ossa"));
+        assert!(is_rancher_proxy(
+            config.server.as_deref().unwrap_or_default()
+        ));
+        assert!(!is_rancher_proxy("https://127.0.0.1:6443"));
+
+        let without_namespace = r#"{"clusters":[{"cluster":{"server":"https://127.0.0.1:6443"}}],"contexts":[{"context":{}}]}"#;
+        let config = parse_minified_config(without_namespace).expect("config is parsed");
+        assert_eq!(config.namespace, None);
+    }
+
+    #[test]
+    fn detects_forbidden_listing() {
+        assert!(is_forbidden(
+            "Error from server (Forbidden): deployments.apps is forbidden: User \"u-1\" cannot list resource \"deployments\""
+        ));
+        assert!(!is_forbidden(
+            "The connection to the server 127.0.0.1:6443 was refused"
+        ));
+    }
+
+    #[test]
+    fn builds_kubectl_arguments_for_a_workload() {
+        let workload = Workload {
+            kind: WorkloadKind::StatefulSet,
+            namespace: "ossa-soc-misp".into(),
+            name: "misp".into(),
+            ready: 1,
+            desired: 1,
+        };
+        assert_eq!(
+            kubectl_args("prod", &workload, &["rollout", "restart"]),
+            vec![
+                "--context",
+                "prod",
+                "--namespace",
+                "ossa-soc-misp",
+                "rollout",
+                "restart",
+                "statefulset/misp"
+            ]
+        );
+    }
+
+    #[test]
+    fn skips_kubectl_log_lines_in_errors() {
+        let stderr = "E1218 10:41:49.954314   35176 memcache.go:381] \"Couldn't get current server API group list\"\nThe connection to the server 127.0.0.1:45369 was refused - did you specify the right host or port?\n";
+        assert_eq!(
+            error_message(stderr),
+            "The connection to the server 127.0.0.1:45369 was refused - did you specify the right host or port?"
+        );
+        assert_eq!(error_message("  \n"), "command failed");
+        assert_eq!(
+            unreachable_hint(
+                "kind-demo",
+                "The connection to the server 127.0.0.1:1 was refused"
+            ),
+            Some("Is the kind cluster running? Start its demo-control-plane container".to_string())
+        );
+        assert_eq!(unreachable_hint("prod", "was refused"), None);
     }
 
     #[test]
