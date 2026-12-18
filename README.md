@@ -21,7 +21,29 @@ Ansible, containers and security scanning.
 - **DevOps first.** The DevOps panel and navigation bar are built in, not
   plugins.
 
-## Build and install (Linux)
+## Install a prebuilt release (Linux x86_64)
+
+Download the latest release into `~/.local/atelier.app` (needs `curl` and
+`zstd`):
+
+```bash
+curl -L https://github.com/WhiteMuush/Atelier/releases/latest/download/atelier-linux-x86_64.tar.zst | tar -I zstd -x -C ~/.local
+```
+
+Run the same command again to update.
+
+The first time, also add the `atelier` command and the app menu entry:
+
+```bash
+mkdir -p ~/.local/bin ~/.local/share/applications
+ln -sfn ~/.local/atelier.app/bin/atelier ~/.local/bin/atelier
+curl -L https://raw.githubusercontent.com/WhiteMuush/Atelier/main/atelier/build/atelier.desktop.in \
+  | sed -e "s|@BIN@|$HOME/.local/atelier.app/bin/atelier|g" \
+        -e "s|@ICON@|$HOME/.local/atelier.app/share/icons/hicolor/512x512/apps/atelier.png|g" \
+  > ~/.local/share/applications/dev.atelier.Atelier.desktop
+```
+
+## Build and install from source (Linux)
 
 Atelier builds inside a [distrobox](https://distrobox.it) container, so
 nothing is layered onto your system.
