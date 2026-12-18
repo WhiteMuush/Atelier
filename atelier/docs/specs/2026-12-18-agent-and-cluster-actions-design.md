@@ -103,3 +103,12 @@ One branch, three releases, each testable on its own:
 2. Production guard and send to agent with the incident bundle (sections 7 and 3).
 3. Kubernetes actions and full Helm (sections 4 and 5).
 4. Container images (section 6).
+
+## 8. Pipeline diagram (added 2026-12-18)
+
+- The CI tab shows as soon as the project has `.gitlab-ci.yml` or `.github/workflows/*.yml`, even without runs. Its "Pipeline" button (and the command "atelier dashboard: show pipeline") opens a floating window in the middle of the screen.
+- The window draws the whole chain: one column per GitLab stage (or per `needs` depth on GitHub), one card per job (role icon, image, manual lock, environment in red for production), curved links (`needs`, or the whole previous stage).
+- It plays the chain in a loop: each column lights up in turn, particles run along the links. Play, pause and replay buttons; hovering a job highlights its links; clicking opens the job at its line. The file is read again every 2 seconds.
+- A DevSecOps audit lists 13 checks (lint, tests, SAST, secrets, dependencies, image scan, SBOM, signing, manual production gate, pinned images, no plaintext secret, artifact expiry, cancelled outdated runs). Missing jobs show as dashed ghost cards in the column where they belong.
+- "Improve with the agent" sends the gaps and asks it to read the matching CI skill first; without a pipeline, "Create a pipeline with the agent" asks for a full DevSecOps chain.
+- Later: live job states from `glab` and `gh`.

@@ -1,0 +1,709 @@
+//! The floating, animated diagram of the project's whole CI/CD chain.
+
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+use editor::Editor;
+use gpui::{
+    Bounds, DismissEvent, EventEmitter, FocusHandle, Focusable, Hsla, PathBuilder, Pixels, Point,
+    ScrollHandle, WeakEntity, canvas, point, px, quad, size,
+};
+use ui::{Tooltip, prelude::*};
+use util::ResultExt as _;
+use workspace::{ModalView, OpenOptions, Workspace};
+
+use crate::{
+    agent,
+    pipeline::{self, Check, Pipeline, Role},
+    skills,
+};
+
+const CARD_WIDTH: f32 = 210.;
+const CARD_HEIGHT: f32 = 78.;
+const COLUMN_GAP: f32 = 96.;
+const ROW_GAP: f32 = 18.;
+const PADDING: f32 = 32.;
+const TITLE_HEIGHT: f32 = 30.;
+const STEP: f32 = 1.4;
+const PAUSE: f32 = 1.8;
+const RELOAD_EVERY: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, PartialEq)]
+enum CardState {
+    Waiting,
+    Running,
+    Done,
+}
+
+struct Ghost {
+    column: usize,
+    label: &'static str,
+}
+
+pub struct PipelineModal {
+    workspace: WeakEntity<Workspace>,
+    root: PathBuf,
+    pipeline: Option<Result<Pipeline, SharedString>>,
+    checks: Vec<Check>,
+    ghosts: Vec<Ghost>,
+    started: Instant,
+    paused_at: Option<f32>,
+    hovered: Option<usize>,
+    loaded_at: Instant,
+    scroll: ScrollHandle,
+    focus_handle: FocusHandle,
+}
+
+impl EventEmitter<DismissEvent> for PipelineModal {}
+impl ModalView for PipelineModal {
+    fn fade_out_background(&self) -> bool {
+        true
+    }
+}
+
+impl Focusable for PipelineModal {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+fn role_icon(role: Role) -> IconName {
+    match role {
+        Role::Lint => IconName::Check,
+        Role::Test => IconName::Debug,
+        Role::Security => IconName::FileLock,
+        Role::Build => IconName::ToolHammer,
+        Role::SupplyChain => IconName::BoxOpen,
+        Role::Deploy => IconName::ArrowUpRight,
+        Role::Other => IconName::Settings,
+    }
+}
+
+fn ghost_column(pipeline: &Pipeline, role: Role) -> usize {
+    let column_of = |wanted: Role| {
+        pipeline.layout.iter().position(|jobs| {
+            jobs.iter()
+                .any(|&index| pipeline.jobs[index].role == wanted)
+        })
+    };
+    let fallback = match role {
+        Role::Security | Role::Lint => [Role::Test, Role::Build],
+        Role::SupplyChain => [Role::Build, Role::Security],
+        _ => [Role::Build, Role::Test],
+    };
+    column_of(role)
+        .or_else(|| fallback.iter().find_map(|&role| column_of(role)))
+        .unwrap_or(pipeline.layout.len().saturating_sub(1) / 2)
+}
+
+impl PipelineModal {
+    pub fn new(workspace: WeakEntity<Workspace>, root: PathBuf, cx: &mut Context<Self>) -> Self {
+        let mut this = Self {
+            workspace,
+            root,
+            pipeline: None,
+            checks: Vec::new(),
+            ghosts: Vec::new(),
+            started: Instant::now(),
+            paused_at: None,
+            hovered: None,
+            loaded_at: Instant::now(),
+            scroll: ScrollHandle::new(),
+            focus_handle: cx.focus_handle(),
+        };
+        this.reload();
+        this
+    }
+
+    fn reload(&mut self) {
+        self.loaded_at = Instant::now();
+        let loaded = pipeline::load(&self.root).map(|result| {
+            result.map_err(|error| {
+                SharedString::from(format!("Could not read the pipeline: {error:#}"))
+            })
+        });
+        let changed = match (&loaded, &self.pipeline) {
+            (Some(Ok(new)), Some(Ok(old))) => new != old,
+            _ => true,
+        };
+        if !changed {
+            return;
+        }
+        self.checks = match &loaded {
+            Some(Ok(pipeline)) => pipeline::audit(pipeline),
+            _ => Vec::new(),
+        };
+        self.ghosts = match &loaded {
+            Some(Ok(pipeline)) => self
+                .checks
+                .iter()
+                .filter_map(|check| {
+                    Some(Ghost {
+                        column: ghost_column(pipeline, check.missing_role?),
+                        label: check.label,
+                    })
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        self.pipeline = loaded;
+    }
+
+    fn elapsed(&self) -> f32 {
+        self.paused_at
+            .unwrap_or_else(|| self.started.elapsed().as_secs_f32())
+    }
+
+    fn toggle_play(&mut self, cx: &mut Context<Self>) {
+        match self.paused_at.take() {
+            Some(at) => self.started = Instant::now() - Duration::from_secs_f32(at),
+            None => self.paused_at = Some(self.started.elapsed().as_secs_f32()),
+        }
+        cx.notify();
+    }
+
+    fn cancel(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(DismissEvent);
+    }
+
+    fn open_job(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Ok(pipeline)) = &self.pipeline else {
+            return;
+        };
+        let job = &pipeline.jobs[index];
+        let (file, line) = (job.file.clone(), job.line);
+        cx.emit(DismissEvent);
+        let Ok(open) = self.workspace.update(cx, |workspace, cx| {
+            workspace.open_abs_path(file, OpenOptions::default(), window, cx)
+        }) else {
+            return;
+        };
+        cx.spawn_in(window, async move |_, cx| {
+            let item = open.await?;
+            if let (Some(line), Some(editor)) = (line, item.downcast::<Editor>()) {
+                editor.update_in(cx, |editor, window, cx| {
+                    let point = text::Point::new(line.saturating_sub(1), 0);
+                    editor.go_to_singleton_buffer_point(point, window, cx);
+                })?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn send_to_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = match &self.pipeline {
+            Some(Ok(pipeline)) => pipeline::fix_prompt(pipeline, &self.checks),
+            None => pipeline::create_prompt(&skills::project_entries(&self.root)),
+            Some(Err(_)) => return,
+        };
+        cx.emit(DismissEvent);
+        self.workspace
+            .update(cx, |workspace, cx| {
+                agent::open_thread(workspace, &prompt, window, cx)
+            })
+            .log_err();
+    }
+
+    /// Top-left corner of every card, ghosts after the jobs of their column.
+    fn positions(
+        &self,
+        pipeline: &Pipeline,
+    ) -> (Vec<Point<Pixels>>, Vec<Point<Pixels>>, Pixels, Pixels) {
+        let column_sizes: Vec<usize> = (0..pipeline.layout.len())
+            .map(|column| {
+                pipeline.layout[column].len()
+                    + self
+                        .ghosts
+                        .iter()
+                        .filter(|ghost| ghost.column == column)
+                        .count()
+            })
+            .collect();
+        let tallest = column_sizes.iter().copied().max().unwrap_or(1) as f32;
+        let content_height = tallest * CARD_HEIGHT + (tallest - 1.).max(0.) * ROW_GAP;
+        let mut jobs = vec![point(px(0.), px(0.)); pipeline.jobs.len()];
+        let mut ghosts = Vec::new();
+        for (column, indices) in pipeline.layout.iter().enumerate() {
+            let count = column_sizes[column] as f32;
+            let height = count * CARD_HEIGHT + (count - 1.).max(0.) * ROW_GAP;
+            let x = PADDING + column as f32 * (CARD_WIDTH + COLUMN_GAP);
+            let top = PADDING + TITLE_HEIGHT + (content_height - height) / 2.;
+            let y = |row: usize| top + row as f32 * (CARD_HEIGHT + ROW_GAP);
+            for (row, &index) in indices.iter().enumerate() {
+                jobs[index] = point(px(x), px(y(row)));
+            }
+            for (offset, _) in self
+                .ghosts
+                .iter()
+                .filter(|ghost| ghost.column == column)
+                .enumerate()
+            {
+                ghosts.push(point(px(x), px(y(indices.len() + offset))));
+            }
+        }
+        let width =
+            PADDING * 2. + pipeline.layout.len() as f32 * (CARD_WIDTH + COLUMN_GAP) - COLUMN_GAP;
+        let height = PADDING * 2. + TITLE_HEIGHT + content_height;
+        (jobs, ghosts, px(width), px(height))
+    }
+
+    fn render_diagram(
+        &self,
+        pipeline: &Pipeline,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (positions, ghost_positions, width, height) = self.positions(pipeline);
+        let columns = pipeline.layout.len();
+        let column_of: Vec<usize> = {
+            let mut column_of = vec![0; pipeline.jobs.len()];
+            for (column, indices) in pipeline.layout.iter().enumerate() {
+                for &index in indices {
+                    column_of[index] = column;
+                }
+            }
+            column_of
+        };
+        let cycle = columns as f32 * STEP + PAUSE;
+        let time = self.elapsed() % cycle;
+        let state = |column: usize| {
+            let start = column as f32 * STEP;
+            if time < start {
+                CardState::Waiting
+            } else if time < start + STEP {
+                CardState::Running
+            } else {
+                CardState::Done
+            }
+        };
+        if self.paused_at.is_none() {
+            window.request_animation_frame();
+        }
+
+        let colors = cx.theme().colors();
+        let status = cx.theme().status();
+        let edge_color = colors.border;
+        let highlight = status.info;
+        let particle = status.info;
+        let edges: Vec<(Point<Pixels>, Point<Pixels>, bool, Option<f32>)> = pipeline
+            .edges
+            .iter()
+            .map(|&(from, to)| {
+                let start = positions[from] + point(px(CARD_WIDTH), px(CARD_HEIGHT / 2.));
+                let end = positions[to] + point(px(0.), px(CARD_HEIGHT / 2.));
+                let highlighted = self
+                    .hovered
+                    .is_some_and(|hovered| hovered == from || hovered == to);
+                // Particles travel from the end of the source's run to the start of the target's.
+                let leave = (column_of[from] as f32 + 0.7) * STEP;
+                let arrive = (column_of[to] as f32 + 0.05) * STEP;
+                let progress = (time >= leave && time <= arrive && arrive > leave)
+                    .then(|| (time - leave) / (arrive - leave));
+                (start, end, highlighted, progress)
+            })
+            .collect();
+
+        let edges_layer = canvas(
+            move |_, _, _| (),
+            move |bounds: Bounds<Pixels>, _, window, _| {
+                let origin = bounds.origin;
+                for (start, end, highlighted, progress) in &edges {
+                    let (start, end) = (*start + origin, *end + origin);
+                    let bend = px(COLUMN_GAP * 0.55);
+                    let (control_a, control_b) =
+                        (start + point(bend, px(0.)), end - point(bend, px(0.)));
+                    let mut builder = PathBuilder::stroke(px(if *highlighted { 2.5 } else { 1.5 }));
+                    builder.move_to(start);
+                    builder.cubic_bezier_to(end, control_a, control_b);
+                    if let Ok(path) = builder.build() {
+                        window.paint_path(path, if *highlighted { highlight } else { edge_color });
+                    }
+                    if let Some(progress) = progress {
+                        for (trail, alpha) in [(0., 1.), (0.06, 0.6), (0.12, 0.3)] {
+                            let t = (progress - trail).clamp(0., 1.);
+                            let at = bezier(start, control_a, control_b, end, t);
+                            let radius = px(4.5 - trail * 15.);
+                            let dot = Bounds::new(
+                                at - point(radius, radius),
+                                size(radius * 2., radius * 2.),
+                            );
+                            let color: Hsla = particle.opacity(alpha);
+                            window.paint_quad(quad(
+                                dot,
+                                radius,
+                                color,
+                                px(0.),
+                                color,
+                                Default::default(),
+                            ));
+                        }
+                    }
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+
+        let titles = pipeline.columns.iter().enumerate().map(|(column, title)| {
+            div()
+                .absolute()
+                .left(px(PADDING + column as f32 * (CARD_WIDTH + COLUMN_GAP)))
+                .top(px(PADDING))
+                .w(px(CARD_WIDTH))
+                .child(
+                    Label::new(title.to_uppercase())
+                        .size(LabelSize::XSmall)
+                        .color(match state(column) {
+                            CardState::Waiting => Color::Muted,
+                            CardState::Running => Color::Accent,
+                            CardState::Done => Color::Success,
+                        }),
+                )
+        });
+
+        let cards = pipeline.jobs.iter().enumerate().map(|(index, job)| {
+            let card_state = state(column_of[index]);
+            let production = job
+                .environment
+                .as_deref()
+                .is_some_and(crate::production::is_production);
+            let pulse = (self.elapsed() * 4.).sin() * 0.5 + 0.5;
+            let border = match card_state {
+                CardState::Waiting => colors.border,
+                CardState::Running => status.info.opacity(0.5 + pulse * 0.5),
+                CardState::Done => status.success,
+            };
+            let hovered = self.hovered == Some(index);
+            div()
+                .id(("pipeline-job", index))
+                .absolute()
+                .left(positions[index].x)
+                .top(positions[index].y)
+                .w(px(CARD_WIDTH))
+                .h(px(CARD_HEIGHT))
+                .p_2()
+                .rounded_md()
+                .border_2()
+                .border_color(border)
+                .bg(if hovered {
+                    colors.element_hover
+                } else {
+                    colors.elevated_surface_background
+                })
+                .when(card_state == CardState::Waiting, |card| card.opacity(0.65))
+                .cursor_pointer()
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    this.hovered = if *hovered {
+                        Some(index)
+                    } else {
+                        this.hovered.filter(|&h| h != index)
+                    };
+                    cx.notify();
+                }))
+                .on_click(cx.listener(move |this, _, window, cx| this.open_job(index, window, cx)))
+                .tooltip(Tooltip::text("Open this job in the file"))
+                .child(
+                    v_flex()
+                        .gap_0p5()
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .child(Icon::new(role_icon(job.role)).size(IconSize::Small).color(
+                                    match card_state {
+                                        CardState::Done => Color::Success,
+                                        CardState::Running => Color::Accent,
+                                        CardState::Waiting => Color::Muted,
+                                    },
+                                ))
+                                .child(
+                                    Label::new(job.name.clone())
+                                        .size(LabelSize::Small)
+                                        .truncate(),
+                                )
+                                .when(job.manual, |row| {
+                                    row.child(
+                                        Icon::new(IconName::Lock)
+                                            .size(IconSize::XSmall)
+                                            .color(Color::Warning),
+                                    )
+                                }),
+                        )
+                        .children(job.image.clone().map(|image| {
+                            Label::new(image)
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted)
+                                .truncate()
+                        }))
+                        .children(job.environment.clone().map(|environment| {
+                            Label::new(format!("→ {environment}"))
+                                .size(LabelSize::XSmall)
+                                .color(if production {
+                                    Color::Error
+                                } else {
+                                    Color::Muted
+                                })
+                                .truncate()
+                        })),
+                )
+        });
+
+        let ghosts = self
+            .ghosts
+            .iter()
+            .zip(ghost_positions)
+            .map(|(ghost, position)| {
+                div()
+                    .absolute()
+                    .left(position.x)
+                    .top(position.y)
+                    .w(px(CARD_WIDTH))
+                    .h(px(CARD_HEIGHT))
+                    .p_2()
+                    .rounded_md()
+                    .border_2()
+                    .border_dashed()
+                    .border_color(status.warning.opacity(0.7))
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                Label::new("Missing")
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Warning),
+                            )
+                            .child(
+                                Label::new(ghost.label)
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            ),
+                    )
+            });
+
+        div()
+            .id("pipeline-diagram")
+            .flex_1()
+            .min_w_0()
+            .overflow_scroll()
+            .track_scroll(&self.scroll)
+            .child(
+                div()
+                    .relative()
+                    .w(width)
+                    .h(height)
+                    .child(edges_layer)
+                    .children(titles)
+                    .children(cards)
+                    .children(ghosts),
+            )
+            .into_any_element()
+    }
+
+    fn render_checks(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let missing = self.checks.iter().filter(|check| !check.passed).count();
+        v_flex()
+            .w(px(290.))
+            .flex_none()
+            .h_full()
+            .p_3()
+            .gap_1()
+            .border_l_1()
+            .border_color(cx.theme().colors().border)
+            .child(Label::new("DevSecOps audit").size(LabelSize::Small))
+            .child(
+                Label::new(if missing == 0 {
+                    "Nothing missing".to_string()
+                } else {
+                    format!("{missing} of {} to fix", self.checks.len())
+                })
+                .size(LabelSize::XSmall)
+                .color(if missing == 0 {
+                    Color::Success
+                } else {
+                    Color::Warning
+                }),
+            )
+            .children(self.checks.iter().map(|check| {
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Icon::new(if check.passed {
+                            IconName::Check
+                        } else {
+                            IconName::XCircle
+                        })
+                        .size(IconSize::XSmall)
+                        .color(if check.passed {
+                            Color::Success
+                        } else {
+                            Color::Error
+                        }),
+                    )
+                    .child(
+                        Label::new(check.label)
+                            .size(LabelSize::XSmall)
+                            .color(if check.passed {
+                                Color::Muted
+                            } else {
+                                Color::Default
+                            }),
+                    )
+            }))
+    }
+}
+
+fn bezier(
+    a: Point<Pixels>,
+    b: Point<Pixels>,
+    c: Point<Pixels>,
+    d: Point<Pixels>,
+    t: f32,
+) -> Point<Pixels> {
+    let u = 1. - t;
+    let mix = |a: Pixels, b: Pixels, c: Pixels, d: Pixels| {
+        a * (u * u * u) + b * (3. * u * u * t) + c * (3. * u * t * t) + d * (t * t * t)
+    };
+    point(mix(a.x, b.x, c.x, d.x), mix(a.y, b.y, c.y, d.y))
+}
+
+impl Render for PipelineModal {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.loaded_at.elapsed() >= RELOAD_EVERY {
+            self.reload();
+        }
+        let viewport = window.viewport_size();
+        let playing = self.paused_at.is_none();
+        let subtitle = match &self.pipeline {
+            Some(Ok(pipeline)) => format!(
+                "{} · {} jobs · {} steps",
+                pipeline.provider.label(),
+                pipeline.jobs.len(),
+                pipeline.columns.len()
+            ),
+            Some(Err(_)) => "The configuration has an error".into(),
+            None => "No .gitlab-ci.yml or .github/workflows in this project".into(),
+        };
+        let agent_label = match &self.pipeline {
+            None => "Create a pipeline with the agent",
+            _ => "Improve with the agent",
+        };
+        let body: AnyElement = match &self.pipeline {
+            Some(Ok(pipeline)) if !pipeline.jobs.is_empty() => {
+                let pipeline = pipeline.clone();
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_start()
+                    .child(self.render_diagram(&pipeline, window, cx))
+                    .child(self.render_checks(cx))
+                    .into_any_element()
+            }
+            Some(Ok(_)) => v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .child(Label::new("The configuration has no job").color(Color::Muted))
+                .into_any_element(),
+            Some(Err(error)) => v_flex()
+                .flex_1()
+                .p_4()
+                .child(Label::new(error.clone()).color(Color::Error))
+                .into_any_element(),
+            None => v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(Label::new("This project has no CI/CD pipeline yet."))
+                .child(
+                    Label::new(
+                        "The agent can write a DevSecOps grade one, following Atelier's skills.",
+                    )
+                    .color(Color::Muted),
+                )
+                .into_any_element(),
+        };
+
+        v_flex()
+            .key_context("AtelierPipeline")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::cancel))
+            .elevation_3(cx)
+            .w(viewport.width * 0.9)
+            .h(viewport.height * 0.82)
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .flex_none()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(cx.theme().colors().border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(Headline::new("CI/CD pipeline").size(HeadlineSize::Small))
+                            .child(
+                                Label::new(subtitle)
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .when(matches!(&self.pipeline, Some(Ok(_))), |row| {
+                                row.child(
+                                    IconButton::new(
+                                        "pipeline-play",
+                                        if playing {
+                                            IconName::DebugPause
+                                        } else {
+                                            IconName::PlayFilled
+                                        },
+                                    )
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(Tooltip::text(if playing { "Pause" } else { "Play" }))
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx))),
+                                )
+                                .child(
+                                    IconButton::new("pipeline-restart", IconName::RotateCw)
+                                        .icon_size(IconSize::Small)
+                                        .tooltip(Tooltip::text("Replay from the start"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.started = Instant::now();
+                                            this.paused_at = None;
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when(!matches!(&self.pipeline, Some(Err(_))), |row| {
+                                row.child(
+                                    Button::new("pipeline-agent", agent_label)
+                                        .style(ButtonStyle::Filled)
+                                        .label_size(LabelSize::Small)
+                                        .start_icon(
+                                            Icon::new(IconName::Sparkle).size(IconSize::Small),
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.send_to_agent(window, cx)
+                                        })),
+                                )
+                            })
+                            .child(
+                                IconButton::new("pipeline-close", IconName::Close)
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(Tooltip::text("Close"))
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
+                            ),
+                    ),
+            )
+            .child(body)
+    }
+}

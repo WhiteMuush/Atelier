@@ -6,6 +6,8 @@ mod form;
 mod launcher;
 mod motion;
 mod nav_bar;
+mod pipeline;
+mod pipeline_view;
 mod probes;
 mod production;
 mod security;
@@ -46,6 +48,8 @@ actions!(
         ToggleLauncher,
         /// Gives the AI agent Atelier's DevOps skills, or takes them back.
         ToggleAgentSkills,
+        /// Shows the animated diagram of the project's CI/CD pipeline.
+        ShowPipeline,
     ]
 );
 
@@ -74,6 +78,7 @@ pub fn init(cx: &mut App) {
             workspace.toggle_panel_focus::<DashboardPanel>(window, cx);
         });
         workspace.register_action(open_tool);
+        workspace.register_action(show_pipeline);
         workspace.register_action(|workspace, _: &ToggleLauncher, _, cx| {
             if let Some(launcher) = workspace.status_bar().read(cx).item_of_type::<Launcher>() {
                 launcher.update(cx, |launcher, cx| launcher.toggle(cx));
@@ -95,6 +100,21 @@ pub fn init(cx: &mut App) {
         });
     })
     .detach();
+}
+
+fn show_pipeline(
+    workspace: &mut Workspace,
+    _: &ShowPipeline,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(root) = devops_state(workspace, cx).and_then(|state| state.read(cx).root(cx)) else {
+        return;
+    };
+    let handle = cx.weak_entity();
+    workspace.toggle_modal(window, cx, |_, cx| {
+        pipeline_view::PipelineModal::new(handle, root, cx)
+    });
 }
 
 fn devops_state(workspace: &Workspace, cx: &App) -> Option<Entity<DevOpsState>> {
@@ -368,7 +388,19 @@ impl DashboardPanel {
         cx: &mut Context<Self>,
     ) -> (Vec<AnyElement>, Vec<AnyElement>) {
         match tool {
-            Tool::Ci => (Vec::new(), self.render_ci(&snapshot.ci, cx)),
+            Tool::Ci => (
+                vec![
+                    Button::new("ci-show-pipeline", "Pipeline")
+                        .label_size(LabelSize::Small)
+                        .start_icon(Icon::new(IconName::PlayFilled).size(IconSize::XSmall))
+                        .tooltip(Tooltip::text("Animated diagram of the whole CI/CD chain"))
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(ShowPipeline.boxed_clone(), cx)
+                        })
+                        .into_any_element(),
+                ],
+                self.render_ci(&snapshot.ci, cx),
+            ),
             Tool::Docker => self.render_docker(&snapshot.docker, cx),
             Tool::Kubernetes => self.render_kubernetes(&snapshot.kubernetes, cx),
             Tool::Helm => self.render_helm(&snapshot.helm, cx),
@@ -384,7 +416,9 @@ impl DashboardPanel {
             Some(Ok(runs)) => runs,
         };
         if runs.is_empty() {
-            return vec![message("No runs yet".into())];
+            return vec![message(
+                "Open Pipeline above for the diagram of the whole chain".into(),
+            )];
         }
 
         runs.iter()

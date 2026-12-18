@@ -691,14 +691,17 @@ async fn probe_helm(executor: &BackgroundExecutor, root: &Path) -> Probe<Helm> {
 }
 
 async fn probe_ci(executor: &BackgroundExecutor, root: &Path) -> Probe<Vec<CiRun>> {
+    // A CI configuration is enough for the tab: the pipeline diagram reads the file.
+    let configured = crate::pipeline::config_files(root).is_some();
+    let no_runs = || configured.then(|| Ok(Vec::new()));
     if !installed("gh") {
-        return None;
+        return no_runs();
     }
-    let remote = run(executor, root, "git", &["remote", "get-url", "origin"])
-        .await
-        .ok()?;
+    let Ok(remote) = run(executor, root, "git", &["remote", "get-url", "origin"]).await else {
+        return no_runs();
+    };
     if !remote.contains("github.com") {
-        return None;
+        return no_runs();
     }
     let runs = run(
         executor,
