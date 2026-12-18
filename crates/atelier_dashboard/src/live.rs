@@ -78,14 +78,11 @@ pub struct LiveRun {
 impl LiveRun {
     /// The live state of a job of the configuration. GitHub adds the matrix values to the name.
     pub fn job(&self, name: &str) -> Option<&LiveJob> {
-        self.jobs
-            .iter()
-            .find(|job| job.name == name)
-            .or_else(|| {
-                self.jobs
-                    .iter()
-                    .find(|job| job.name.starts_with(&format!("{name} (")))
-            })
+        self.jobs.iter().find(|job| job.name == name).or_else(|| {
+            self.jobs
+                .iter()
+                .find(|job| job.name.starts_with(&format!("{name} (")))
+        })
     }
 }
 
@@ -226,7 +223,13 @@ fn overall(statuses: impl IntoIterator<Item = LiveStatus>) -> LiveStatus {
 }
 
 async fn branch(executor: &BackgroundExecutor, root: &Path) -> Result<String> {
-    let branch = probes::run(executor, root, "git", &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
+    let branch = probes::run(
+        executor,
+        root,
+        "git",
+        &["rev-parse", "--abbrev-ref", "HEAD"],
+    )
+    .await?;
     Ok(branch.trim().to_string())
 }
 
@@ -240,7 +243,9 @@ pub async fn fetch(
     match provider {
         Provider::GitLab => {
             if which::which("glab").is_err() {
-                return Err(anyhow!("Install glab and run `glab auth login` to see live jobs"));
+                return Err(anyhow!(
+                    "Install glab and run `glab auth login` to see live jobs"
+                ));
             }
             let branch_query: String = url_encode(&branch);
             let pipelines = probes::run(
@@ -266,7 +271,9 @@ pub async fn fetch(
                 "glab",
                 &[
                     "api".to_string(),
-                    format!("projects/:fullpath/pipelines/{id}/jobs?per_page=100&include_retried=false"),
+                    format!(
+                        "projects/:fullpath/pipelines/{id}/jobs?per_page=100&include_retried=false"
+                    ),
                 ],
             )
             .await
@@ -275,7 +282,9 @@ pub async fn fetch(
         }
         Provider::GitHub => {
             if which::which("gh").is_err() {
-                return Err(anyhow!("Install gh and run `gh auth login` to see live jobs"));
+                return Err(anyhow!(
+                    "Install gh and run `gh auth login` to see live jobs"
+                ));
             }
             let runs = probes::run(
                 executor,
@@ -285,7 +294,7 @@ pub async fn fetch(
                     "run",
                     "list",
                     "--branch",
-                    &branch,
+                    branch.as_str(),
                     "--limit",
                     "20",
                     "--json",
@@ -306,7 +315,13 @@ pub async fn fetch(
                     executor,
                     root,
                     "gh",
-                    &["run", "view", &run.id.to_string(), "--json", "jobs"],
+                    &[
+                        "run".to_string(),
+                        "view".to_string(),
+                        run.id.to_string(),
+                        "--json".to_string(),
+                        "jobs".to_string(),
+                    ],
                 )
                 .await
                 .context("gh could not read the jobs")?;
@@ -348,13 +363,21 @@ mod tests {
             {"name":"lint","status":"success","web_url":"u1"},
             {"name":"lint","status":"failed","web_url":"u0"}
         ]"#;
-        let run = parse_gitlab(pipelines, jobs).expect("parsed").expect("a run");
+        let run = parse_gitlab(pipelines, jobs)
+            .expect("parsed")
+            .expect("a run");
         assert_eq!(run.id, "#4521");
         assert_eq!(run.status, LiveStatus::Running);
         assert_eq!(run.sha, "a1b2c3d4");
         assert_eq!(run.jobs.len(), 3);
-        assert_eq!(run.job("lint").map(|job| job.status), Some(LiveStatus::Success));
-        assert_eq!(run.job("deploy-prod").map(|job| job.status), Some(LiveStatus::Manual));
+        assert_eq!(
+            run.job("lint").map(|job| job.status),
+            Some(LiveStatus::Success)
+        );
+        assert_eq!(
+            run.job("deploy-prod").map(|job| job.status),
+            Some(LiveStatus::Manual)
+        );
         assert_eq!(parse_gitlab("[]", "[]").expect("parsed"), None);
     }
 
@@ -369,9 +392,21 @@ mod tests {
         assert_eq!(latest[0].id, 2);
         let jobs = parse_gh_jobs(r#"{"jobs":[{"name":"test (node 22)","status":"completed","conclusion":"success","url":"j"}]}"#)
             .expect("parsed");
-        let run = LiveRun { id: "#2".into(), status: LiveStatus::Running, url: String::new(), sha: String::new(), jobs };
-        assert_eq!(run.job("test").map(|job| job.status), Some(LiveStatus::Success));
-        assert_eq!(overall([LiveStatus::Success, LiveStatus::Running]), LiveStatus::Running);
+        let run = LiveRun {
+            id: "#2".into(),
+            status: LiveStatus::Running,
+            url: String::new(),
+            sha: String::new(),
+            jobs,
+        };
+        assert_eq!(
+            run.job("test").map(|job| job.status),
+            Some(LiveStatus::Success)
+        );
+        assert_eq!(
+            overall([LiveStatus::Success, LiveStatus::Running]),
+            LiveStatus::Running
+        );
         assert_eq!(url_encode("feat/live jobs"), "feat%2Flive%20jobs");
     }
 }

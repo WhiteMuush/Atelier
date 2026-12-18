@@ -4,6 +4,7 @@ mod agent_context;
 mod commands;
 mod form;
 mod launcher;
+mod live;
 mod motion;
 mod nav_bar;
 mod pipeline;
