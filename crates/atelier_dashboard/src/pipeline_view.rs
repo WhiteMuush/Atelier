@@ -8,7 +8,7 @@ use std::{
 use editor::Editor;
 use gpui::{
     Bounds, DismissEvent, EventEmitter, FocusHandle, Focusable, Hsla, PathBuilder, Pixels, Point,
-    ScrollHandle, WeakEntity, canvas, point, px, quad, size,
+    ScrollHandle, Task, WeakEntity, canvas, point, px, quad, size,
 };
 use ui::{Tooltip, prelude::*};
 use util::ResultExt as _;
@@ -16,9 +16,11 @@ use workspace::{ModalView, OpenOptions, Workspace};
 
 use crate::{
     agent,
+    ci::{self, LintFinding},
     live::{self, LiveRun, LiveStatus},
+    log_view,
     pipeline::{self, Check, Pipeline, Role},
-    skills,
+    probes, skills,
 };
 
 const CARD_WIDTH: f32 = 210.;
@@ -67,6 +69,10 @@ pub struct PipelineModal {
     live_run: Option<LiveRun>,
     live_error: Option<SharedString>,
     live_fetched_at: Instant,
+    lint: Option<Result<Vec<LintFinding>, SharedString>>,
+    linting: bool,
+    action_status: Option<(SharedString, Color)>,
+    action_task: Task<()>,
 }
 
 impl EventEmitter<DismissEvent> for PipelineModal {}
@@ -130,6 +136,10 @@ impl PipelineModal {
             live_error: None,
             // A fetch is due right away; the first render starts it.
             live_fetched_at: Instant::now() - LIVE_RELOAD_EVERY,
+            lint: None,
+            linting: false,
+            action_status: None,
+            action_task: Task::ready(()),
         };
         this.reload();
         this
@@ -274,11 +284,35 @@ impl PipelineModal {
             return;
         };
         let job = &pipeline.jobs[index];
-        if let Some(url) = self.live_url(&job.name) {
-            cx.open_url(&url);
+        let live_job = (self.mode == Mode::Live)
+            .then(|| self.live_run.as_ref())
+            .flatten()
+            .and_then(|run| Some((run.clone(), run.job(&job.name)?.clone())));
+        if let Some((run, live_job)) = live_job {
+            let provider = pipeline.provider;
+            cx.emit(DismissEvent);
+            log_view::open(
+                self.workspace.clone(),
+                self.root.clone(),
+                provider,
+                run,
+                live_job,
+                window,
+                cx,
+            );
             return;
         }
         let (file, line) = (job.file.clone(), job.line);
+        self.open_file_line(file, line, window, cx);
+    }
+
+    fn open_file_line(
+        &mut self,
+        file: PathBuf,
+        line: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.emit(DismissEvent);
         let Ok(open) = self.workspace.update(cx, |workspace, cx| {
             workspace.open_abs_path(file, OpenOptions::default(), window, cx)
@@ -543,7 +577,7 @@ impl PipelineModal {
                 }))
                 .on_click(cx.listener(move |this, _, window, cx| this.open_job(index, window, cx)))
                 .tooltip(Tooltip::text(if self.live_url(&job.name).is_some() {
-                    "Open this job's log"
+                    "Open this job's log in Atelier"
                 } else {
                     "Open this job in the file"
                 }))
@@ -653,6 +687,123 @@ impl PipelineModal {
             .into_any_element()
     }
 
+    fn rerun_failed(&mut self, cx: &mut Context<Self>) {
+        let (Some(Ok(pipeline)), Some(run)) = (&self.pipeline, &self.live_run) else {
+            return;
+        };
+        let (program, args) = ci::rerun_command(pipeline.provider, run, None);
+        let executor = cx.background_executor().clone();
+        let root = self.root.clone();
+        self.action_status = Some(("Rerunning the failed jobs…".into(), Color::Muted));
+        cx.notify();
+        self.action_task = cx.spawn(async move |this, cx| {
+            let result = probes::run(&executor, &root, program, &args).await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(_) => {
+                        this.action_status = Some(("Rerun started".into(), Color::Success));
+                        // Show the new run at once instead of at the next poll.
+                        this.fetch_live(cx);
+                    }
+                    Err(error) => {
+                        this.action_status =
+                            Some((format!("{program}: {error:#}").into(), Color::Error));
+                    }
+                }
+                cx.notify();
+            })
+            .log_err();
+        });
+    }
+
+    fn run_lint(&mut self, cx: &mut Context<Self>) {
+        let Some(Ok(pipeline)) = &self.pipeline else {
+            return;
+        };
+        let provider = pipeline.provider;
+        let executor = cx.background_executor().clone();
+        let root = self.root.clone();
+        self.linting = true;
+        cx.notify();
+        self.action_task = cx.spawn(async move |this, cx| {
+            let result = ci::lint(&executor, &root, provider).await;
+            this.update(cx, |this, cx| {
+                this.linting = false;
+                this.lint = Some(match result {
+                    Some(result) => {
+                        result.map_err(|error| SharedString::from(format!("{error:#}")))
+                    }
+                    None => Err(match provider {
+                        pipeline::Provider::GitLab => {
+                            "Install glab to lint the configuration".into()
+                        }
+                        pipeline::Provider::GitHub => {
+                            "Install actionlint to lint the workflows".into()
+                        }
+                    }),
+                });
+                cx.notify();
+            })
+            .log_err();
+        });
+    }
+
+    fn render_lint(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let lint = self.lint.as_ref()?;
+        let rows: Vec<AnyElement> = match lint {
+            Err(error) => vec![
+                Label::new(error.clone())
+                    .size(LabelSize::XSmall)
+                    .color(Color::Error)
+                    .into_any_element(),
+            ],
+            Ok(findings) if findings.is_empty() => vec![
+                Label::new("No lint error")
+                    .size(LabelSize::XSmall)
+                    .color(Color::Success)
+                    .into_any_element(),
+            ],
+            Ok(findings) => findings
+                .iter()
+                .enumerate()
+                .map(|(index, finding)| {
+                    let file = self.root.join(&finding.file);
+                    let line = finding.line;
+                    let location = match finding.line {
+                        Some(line) => format!("{}:{line}", finding.file),
+                        None => finding.file.clone(),
+                    };
+                    v_flex()
+                        .id(("pipeline-lint", index))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.emit(DismissEvent);
+                            this.open_file_line(file.clone(), line, window, cx);
+                        }))
+                        .child(
+                            Label::new(location)
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted),
+                        )
+                        .child(
+                            Label::new(finding.message.clone())
+                                .size(LabelSize::XSmall)
+                                .color(Color::Error),
+                        )
+                        .into_any_element()
+                })
+                .collect(),
+        };
+        Some(
+            v_flex()
+                .pt_2()
+                .gap_1()
+                .child(Label::new("Lint").size(LabelSize::Small))
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
     fn render_checks(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let missing = self.checks.iter().filter(|check| !check.passed).count();
         v_flex()
@@ -703,6 +854,7 @@ impl PipelineModal {
                             }),
                     )
             }))
+            .children(self.render_lint(cx))
     }
 }
 
@@ -822,6 +974,16 @@ impl Render for PipelineModal {
                                     .size(LabelSize::Small)
                                     .color(Color::Muted),
                             )
+                            .when_some(self.action_status.clone(), |row, (status, color)| {
+                                row.child(
+                                    div().max_w(px(280.)).child(
+                                        Label::new(status)
+                                            .size(LabelSize::XSmall)
+                                            .color(color)
+                                            .truncate(),
+                                    ),
+                                )
+                            })
                             .when_some(
                                 self.live_error.clone().filter(|_| self.mode == Mode::Live),
                                 |row, error| {
@@ -866,6 +1028,36 @@ impl Render for PipelineModal {
                                             this.fetch_live(cx);
                                             cx.notify();
                                         })),
+                                )
+                                .when(
+                                    live_run
+                                        .as_ref()
+                                        .is_some_and(|run| run.status == LiveStatus::Failed),
+                                    |row| {
+                                        row.child(
+                                            Button::new("pipeline-rerun-failed", "Rerun failed")
+                                                .label_size(LabelSize::XSmall)
+                                                .start_icon(
+                                                    Icon::new(IconName::RotateCw)
+                                                        .size(IconSize::XSmall),
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.rerun_failed(cx)
+                                                })),
+                                        )
+                                    },
+                                )
+                                .child(
+                                    Button::new(
+                                        "pipeline-lint",
+                                        if self.linting { "Linting…" } else { "Lint" },
+                                    )
+                                    .label_size(LabelSize::XSmall)
+                                    .disabled(self.linting)
+                                    .tooltip(Tooltip::text(
+                                        "Check the configuration without pushing",
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| this.run_lint(cx))),
                                 )
                                 .when_some(
                                     live_run

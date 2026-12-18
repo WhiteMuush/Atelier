@@ -1312,6 +1312,7 @@ dependencies = [
  "futures 0.3.34",
  "gpui",
  "menu",
+ "multi_buffer",
  "project",
  "schemars 1.0.4",
  "serde",

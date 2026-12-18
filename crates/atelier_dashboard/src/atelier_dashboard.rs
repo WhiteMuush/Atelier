@@ -1,10 +1,12 @@
 mod actions;
 mod agent;
 mod agent_context;
+mod ci;
 mod commands;
 mod form;
 mod launcher;
 mod live;
+mod log_view;
 mod motion;
 mod nav_bar;
 mod pipeline;
@@ -441,14 +443,33 @@ impl DashboardPanel {
                         format!("gh run watch {id}"),
                         cx,
                     )),
-                    RunState::Failure => actions.push(self.command_button(
-                        format!("ci-rerun-{id}"),
-                        IconName::Rerun,
-                        "Re-run failed jobs",
-                        "gh",
-                        vec!["run".into(), "rerun".into(), id.clone(), "--failed".into()],
-                        cx,
-                    )),
+                    RunState::Failure => {
+                        let (run_id, url, name) =
+                            (id.clone(), run.url.clone(), run.workflow_name.clone());
+                        actions.push(self.button(
+                            format!("ci-log-{id}"),
+                            IconName::Terminal,
+                            "Open the failed log here",
+                            move |this, window, cx| {
+                                this.open_run_log(
+                                    run_id.clone(),
+                                    url.clone(),
+                                    name.clone(),
+                                    window,
+                                    cx,
+                                )
+                            },
+                            cx,
+                        ));
+                        actions.push(self.command_button(
+                            format!("ci-rerun-{id}"),
+                            IconName::Rerun,
+                            "Re-run failed jobs",
+                            "gh",
+                            vec!["run".into(), "rerun".into(), id.clone(), "--failed".into()],
+                            cx,
+                        ));
+                    }
                     RunState::Success | RunState::Neutral => {}
                 }
                 let url = run.url.clone();
@@ -465,6 +486,42 @@ impl DashboardPanel {
                 .into_any_element()
             })
             .collect()
+    }
+
+    fn open_run_log(
+        &mut self,
+        run_id: String,
+        url: String,
+        workflow: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.state.read(cx).root(cx) else {
+            return;
+        };
+        let job = live::LiveJob {
+            id: String::new(),
+            run_id: run_id.clone(),
+            name: workflow,
+            status: live::LiveStatus::Failed,
+            url: url.clone(),
+        };
+        let run = live::LiveRun {
+            id: format!("#{run_id}"),
+            status: live::LiveStatus::Failed,
+            url,
+            sha: String::new(),
+            jobs: vec![job.clone()],
+        };
+        log_view::open(
+            self.workspace.clone(),
+            root,
+            pipeline::Provider::GitHub,
+            run,
+            job,
+            window,
+            cx,
+        );
     }
 
     fn render_docker(

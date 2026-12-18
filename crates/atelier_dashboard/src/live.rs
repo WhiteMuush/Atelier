@@ -61,6 +61,10 @@ impl LiveStatus {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LiveJob {
+    /// GitLab job id, or GitHub job database id.
+    pub id: String,
+    /// The pipeline (GitLab) or workflow run (GitHub) the job belongs to.
+    pub run_id: String,
     pub name: String,
     pub status: LiveStatus,
     pub url: String,
@@ -98,6 +102,8 @@ struct GitLabPipeline {
 
 #[derive(Deserialize)]
 struct GitLabJob {
+    #[serde(default)]
+    id: u64,
     name: String,
     status: String,
     #[serde(default)]
@@ -119,6 +125,8 @@ pub fn parse_gitlab(pipelines: &str, jobs: &str) -> Result<Option<LiveRun>> {
         jobs: dedup(
             jobs.into_iter()
                 .map(|job| LiveJob {
+                    id: job.id.to_string(),
+                    run_id: pipeline.id.to_string(),
                     status: LiveStatus::from_gitlab(&job.status),
                     name: job.name,
                     url: job.web_url,
@@ -158,6 +166,8 @@ struct GhJobs {
 
 #[derive(Deserialize)]
 struct GhJob {
+    #[serde(rename = "databaseId", default)]
+    database_id: u64,
     name: String,
     #[serde(default)]
     status: String,
@@ -193,12 +203,14 @@ struct GhRunSummary {
     sha: String,
 }
 
-pub fn parse_gh_jobs(jobs: &str) -> Result<Vec<LiveJob>> {
+pub fn parse_gh_jobs(jobs: &str, run_id: &str) -> Result<Vec<LiveJob>> {
     let jobs: GhJobs = serde_json::from_str(jobs)?;
     Ok(jobs
         .jobs
         .into_iter()
         .map(|job| LiveJob {
+            id: job.database_id.to_string(),
+            run_id: run_id.to_string(),
             status: LiveStatus::from_github(&job.status, &job.conclusion),
             name: job.name,
             url: job.url,
@@ -325,7 +337,7 @@ pub async fn fetch(
                 )
                 .await
                 .context("gh could not read the jobs")?;
-                jobs.extend(parse_gh_jobs(&output)?);
+                jobs.extend(parse_gh_jobs(&output, &run.id.to_string())?);
             }
             Ok(Some(LiveRun {
                 id,
@@ -390,7 +402,7 @@ mod tests {
         let latest = latest_runs(runs).expect("parsed");
         assert_eq!(latest.len(), 1);
         assert_eq!(latest[0].id, 2);
-        let jobs = parse_gh_jobs(r#"{"jobs":[{"name":"test (node 22)","status":"completed","conclusion":"success","url":"j"}]}"#)
+        let jobs = parse_gh_jobs(r#"{"jobs":[{"databaseId":31,"name":"test (node 22)","status":"completed","conclusion":"success","url":"j"}]}"#, "2")
             .expect("parsed");
         let run = LiveRun {
             id: "#2".into(),
