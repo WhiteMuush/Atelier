@@ -40,16 +40,6 @@ pub fn exec_shell(context: &str, workload: &Workload) -> String {
     )
 }
 
-pub fn port_forward(context: &str, workload: &Workload, port: u16) -> String {
-    let mut args = kubectl_scope(context, &workload.namespace);
-    args.extend([
-        "port-forward".into(),
-        workload.target(),
-        format!("{port}:{port}"),
-    ]);
-    join("kubectl", &args)
-}
-
 pub fn apply_diff(context: &str, file: &str) -> String {
     join(
         "kubectl",
@@ -329,7 +319,9 @@ mod tests {
             ready: 0,
             desired: 2,
             image: Some("shop/api:1.2".into()),
+            container: Some("api".into()),
             port: Some(8080),
+            created: None,
         }
     }
 
@@ -339,10 +331,6 @@ mod tests {
         assert_eq!(
             events("kind-dev", &workload),
             "kubectl --context kind-dev --namespace shop events --for deployment/api"
-        );
-        assert_eq!(
-            port_forward("kind-dev", &workload, 8080),
-            "kubectl --context kind-dev --namespace shop port-forward deployment/api 8080:8080"
         );
         assert!(exec_shell("kind-dev", &workload).starts_with(
             "kubectl --context kind-dev --namespace shop exec -it deployment/api -- sh -c"

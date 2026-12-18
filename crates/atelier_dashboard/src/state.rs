@@ -433,7 +433,9 @@ mod tests {
             ready,
             desired,
             image: None,
+            container: None,
             port: None,
+            created: None,
         }
     }
 
@@ -442,6 +444,7 @@ mod tests {
             kubernetes: Some(Ok(Kubernetes {
                 context: "prod".into(),
                 contexts: Vec::new(),
+                namespace: "default".into(),
                 workloads,
             })),
             ..Snapshot::default()

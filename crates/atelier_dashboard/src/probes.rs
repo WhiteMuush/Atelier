@@ -76,6 +76,8 @@ impl Container {
 pub struct Kubernetes {
     pub context: SharedString,
     pub contexts: Vec<SharedString>,
+    /// Namespace of the current context, where manifests without one are applied.
+    pub namespace: SharedString,
     /// Sorted by namespace, then name.
     pub workloads: Result<Vec<Workload>, SharedString>,
 }
@@ -95,7 +97,7 @@ impl WorkloadKind {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Workload {
     pub kind: WorkloadKind,
     pub namespace: SharedString,
@@ -104,8 +106,12 @@ pub struct Workload {
     pub desired: u32,
     /// Image of the first container.
     pub image: Option<String>,
+    /// Name of the first container, for set image.
+    pub container: Option<String>,
     /// First port declared by a container, for port-forward.
     pub port: Option<u16>,
+    /// `metadata.creationTimestamp`, RFC 3339.
+    pub created: Option<String>,
 }
 
 impl Workload {
@@ -405,9 +411,14 @@ async fn probe_kubernetes(executor: &BackgroundExecutor, root: &Path) -> Probe<K
                 None => SharedString::from(message),
             }
         });
+    let namespace = config
+        .namespace
+        .clone()
+        .unwrap_or_else(|| "default".to_string());
     Some(Ok(Kubernetes {
         context: context.into(),
         contexts,
+        namespace: namespace.into(),
         workloads,
     }))
 }
@@ -572,10 +583,13 @@ fn parse_workloads(output: &str) -> Result<Vec<Workload>> {
         status: Status,
     }
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct Metadata {
         name: String,
         #[serde(default)]
         namespace: String,
+        #[serde(default)]
+        creation_timestamp: Option<String>,
     }
     #[derive(Deserialize, Default)]
     struct Spec {
@@ -595,6 +609,8 @@ fn parse_workloads(output: &str) -> Result<Vec<Workload>> {
     }
     #[derive(Deserialize, Default)]
     struct ContainerSpec {
+        #[serde(default)]
+        name: Option<String>,
         #[serde(default)]
         image: Option<String>,
         #[serde(default)]
@@ -634,6 +650,14 @@ fn parse_workloads(output: &str) -> Result<Vec<Workload>> {
                     .containers
                     .first()
                     .and_then(|container| container.image.clone()),
+                container: item
+                    .spec
+                    .template
+                    .spec
+                    .containers
+                    .first()
+                    .and_then(|container| container.name.clone()),
+                created: item.metadata.creation_timestamp,
                 port: item
                     .spec
                     .template
@@ -764,7 +788,7 @@ mod tests {
     #[test]
     fn parses_kubectl_workloads() {
         let output = r#"{"kind":"List","items":[
-            {"kind":"Deployment","metadata":{"name":"api","namespace":"web"},"spec":{"replicas":3,"template":{"spec":{"containers":[{"image":"shop/api:1.2","ports":[{"containerPort":8080}]}]}}},"status":{"readyReplicas":2}},
+            {"kind":"Deployment","metadata":{"name":"api","namespace":"web","creationTimestamp":"2026-12-15T10:00:00Z"},"spec":{"replicas":3,"template":{"spec":{"containers":[{"name":"api","image":"shop/api:1.2","ports":[{"containerPort":8080}]}]}}},"status":{"readyReplicas":2}},
             {"kind":"StatefulSet","metadata":{"name":"db","namespace":"data"},"spec":{"replicas":1},"status":{"readyReplicas":1}},
             {"kind":"Deployment","metadata":{"name":"idle","namespace":"web"},"spec":{"replicas":0},"status":{}},
             {"kind":"DaemonSet","metadata":{"name":"agent","namespace":"web"},"spec":{},"status":{}}
@@ -792,6 +816,12 @@ mod tests {
         );
         assert_eq!(workloads[0].image.as_deref(), Some("shop/api:1.2"));
         assert_eq!(workloads[0].port, Some(8080));
+        assert_eq!(workloads[0].container.as_deref(), Some("api"));
+        assert_eq!(
+            workloads[0].created.as_deref(),
+            Some("2026-12-15T10:00:00Z")
+        );
+        assert_eq!(workloads[1].container, None);
     }
 
     #[test]
@@ -840,7 +870,9 @@ mod tests {
             name: "misp".into(),
             ready: 1,
             image: None,
+            container: None,
             port: None,
+            created: None,
             desired: 1,
         };
         assert_eq!(

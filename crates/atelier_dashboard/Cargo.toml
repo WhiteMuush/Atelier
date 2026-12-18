@@ -17,6 +17,7 @@ agent_servers.workspace = true
 agent_ui.workspace = true
 db.workspace = true
 anyhow.workspace = true
+chrono.workspace = true
 editor.workspace = true
 menu.workspace = true
 multi_buffer.workspace = true

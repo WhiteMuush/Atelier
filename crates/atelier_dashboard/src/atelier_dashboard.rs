@@ -4,6 +4,8 @@ mod agent_context;
 mod ci;
 mod commands;
 mod form;
+mod kube;
+mod kube_actions;
 mod launcher;
 mod live;
 mod log_view;
@@ -174,6 +176,8 @@ pub struct DashboardPanel {
     pending_action: Option<SharedString>,
     action_error: Option<SharedString>,
     action_task: Task<()>,
+    port_forwards: Vec<kube_actions::RunningForward>,
+    next_forward_id: usize,
 }
 
 impl DashboardPanel {
@@ -195,6 +199,8 @@ impl DashboardPanel {
                     pending_action: None,
                     action_error: None,
                     action_task: Task::ready(()),
+                    port_forwards: Vec::new(),
+                    next_forward_id: 0,
                 }
             }))
         })?
@@ -649,7 +655,15 @@ impl DashboardPanel {
                     .into_any_element(),
             );
         }
-        if let Some(apply) = self.render_apply_button(&kubernetes.context, cx) {
+        let manifest = self.open_manifest(cx);
+        let missing = match (&manifest, &kubernetes.workloads) {
+            (Some(Ok(resources)), Ok(workloads)) => resources.iter().any(|resource| {
+                kube::live_state(resource, workloads, &kubernetes.namespace)
+                    == kube::LiveState::Missing
+            }),
+            _ => false,
+        };
+        if let Some(apply) = self.render_apply_button(&kubernetes.context, missing, cx) {
             header_actions.push(apply);
         }
         if kubernetes.contexts.len() > 1 {
@@ -669,6 +683,10 @@ impl DashboardPanel {
             )
             .into_any_element(),
         ];
+        rows.extend(self.render_port_forwards(cx));
+        if let (Some(manifest), Ok(workloads)) = (&manifest, &kubernetes.workloads) {
+            rows.extend(self.render_manifest_state(manifest, workloads, &kubernetes.namespace));
+        }
         let workloads = match &kubernetes.workloads {
             Err(error) => {
                 rows.push(message(error.clone()));

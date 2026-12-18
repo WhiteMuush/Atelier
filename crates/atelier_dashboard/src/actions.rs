@@ -231,17 +231,26 @@ impl DashboardPanel {
                         commands::exec_shell(&context, &workload),
                     );
                     if let Some(port) = workload.port {
-                        menu = terminal_entry(
+                        let (context, workload) = (context.clone(), workload.clone());
+                        menu = panel_entry(
                             menu,
                             &panel,
-                            format!("Port-forward {port}"),
-                            commands::port_forward(&context, &workload, port),
+                            "Port-forward…",
+                            move |panel, window, cx| {
+                                panel.open_port_forward_form(
+                                    context.clone(),
+                                    workload.clone(),
+                                    port,
+                                    window,
+                                    cx,
+                                )
+                            },
                         );
                     }
                     menu = menu.separator();
                     let restart_args = kubectl_args(&context, &workload, &["rollout", "restart"]);
                     let restart_command = kubectl(&["rollout", "restart"]);
-                    let restart_context = context.clone();
+                    let restart_context = crate::kube_actions::guarded_target(&context, &workload);
                     menu =
                         panel_entry(menu, &panel, "Rollout restart", move |panel, window, cx| {
                             let args = restart_args.clone();
@@ -261,6 +270,30 @@ impl DashboardPanel {
                                 cx,
                             );
                         });
+                    {
+                        let (context, workload) = (context.clone(), workload.clone());
+                        menu = panel_entry(menu, &panel, "Scale…", move |panel, window, cx| {
+                            panel.open_scale_form(context.clone(), workload.clone(), window, cx)
+                        });
+                    }
+                    {
+                        let (context, workload) = (context.clone(), workload.clone());
+                        menu =
+                            panel_entry(menu, &panel, "Set image…", move |panel, window, cx| {
+                                panel.open_set_image_form(
+                                    context.clone(),
+                                    workload.clone(),
+                                    window,
+                                    cx,
+                                )
+                            });
+                    }
+                    {
+                        let (context, workload) = (context.clone(), workload.clone());
+                        menu = panel_entry(menu, &panel, "Delete…", move |panel, window, cx| {
+                            panel.delete_workload(context.clone(), workload.clone(), window, cx)
+                        });
+                    }
                     if workload.desired > 0 && !workload.is_ready() {
                         let context = context.clone();
                         let workload = workload.clone();
@@ -393,6 +426,7 @@ impl DashboardPanel {
     pub(crate) fn render_apply_button(
         &self,
         context: &SharedString,
+        highlighted: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let path = self.active_manifest(cx)?;
@@ -400,6 +434,7 @@ impl DashboardPanel {
         Some(
             Button::new("kubernetes-apply-file", "Apply this file")
                 .label_size(LabelSize::Small)
+                .when(highlighted, |button| button.style(ButtonStyle::Filled))
                 .disabled(self.pending_action.is_some())
                 .tooltip(Tooltip::text(
                     "Shows kubectl diff, then applies after you confirm",
