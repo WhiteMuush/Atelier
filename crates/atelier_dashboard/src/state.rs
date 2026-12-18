@@ -417,6 +417,7 @@ mod tests {
                 engine: "docker",
                 compose: true,
                 containers: vec![container("web", "running"), container("db", "exited")],
+                images: Ok(Vec::new()),
             })),
             ..Snapshot::default()
         };

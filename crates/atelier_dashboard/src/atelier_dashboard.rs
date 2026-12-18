@@ -3,6 +3,8 @@ mod agent;
 mod agent_context;
 mod ci;
 mod commands;
+mod docker;
+mod docker_actions;
 mod form;
 mod kube;
 mod kube_actions;
@@ -24,7 +26,7 @@ use gpui::{
     Action, Anchor, AnyElement, App, AsyncWindowContext, ClickEvent, Context, Entity, EventEmitter,
     FocusHandle, Focusable, Pixels, Render, SharedString, Task, WeakEntity, Window, actions, px,
 };
-use probes::{CiRun, Container, Probe, RunState, Snapshot, shell_quote};
+use probes::{CiRun, Probe, RunState, Snapshot};
 use schemars::JsonSchema;
 use security::Severity;
 use serde::Deserialize;
@@ -178,6 +180,7 @@ pub struct DashboardPanel {
     action_task: Task<()>,
     port_forwards: Vec<kube_actions::RunningForward>,
     next_forward_id: usize,
+    images_open: bool,
 }
 
 impl DashboardPanel {
@@ -201,6 +204,7 @@ impl DashboardPanel {
                     action_task: Task::ready(()),
                     port_forwards: Vec::new(),
                     next_forward_id: 0,
+                    images_open: false,
                 }
             }))
         })?
@@ -528,108 +532,6 @@ impl DashboardPanel {
             window,
             cx,
         );
-    }
-
-    fn render_docker(
-        &self,
-        probe: &Probe<probes::Docker>,
-        cx: &mut Context<Self>,
-    ) -> (Vec<AnyElement>, Vec<AnyElement>) {
-        let docker = match probe {
-            None => return (Vec::new(), Vec::new()),
-            Some(Err(error)) => return (Vec::new(), vec![message(error.clone())]),
-            Some(Ok(docker)) => docker,
-        };
-
-        let engine = docker.engine;
-        let mut header_actions = Vec::new();
-        if docker.compose {
-            header_actions.push(self.terminal_button(
-                "compose-up",
-                IconName::PlayOutlined,
-                "Compose up",
-                format!("{engine} compose up -d"),
-                cx,
-            ));
-            header_actions.push(self.terminal_button(
-                "compose-down",
-                IconName::Stop,
-                "Compose down",
-                format!("{engine} compose down"),
-                cx,
-            ));
-        }
-
-        if let Some(image) = self.render_image_menu(engine, cx) {
-            header_actions.insert(0, image);
-        }
-
-        let rows = if docker.containers.is_empty() {
-            vec![message("No containers".into())]
-        } else {
-            docker
-                .containers
-                .iter()
-                .map(|container| self.render_container(engine, container, cx))
-                .collect()
-        };
-        (header_actions, rows)
-    }
-
-    fn render_container(
-        &self,
-        engine: &'static str,
-        container: &Container,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let name = container.name.clone();
-        let mut actions = vec![self.terminal_button(
-            format!("container-logs-{name}"),
-            IconName::Terminal,
-            "Follow logs",
-            format!("{engine} logs --follow --tail 200 {}", shell_quote(&name)),
-            cx,
-        )];
-        if container.is_running() {
-            actions.push(self.command_button(
-                format!("container-restart-{name}"),
-                IconName::RotateCw,
-                "Restart",
-                engine,
-                vec!["restart".into(), name.clone()],
-                cx,
-            ));
-            actions.push(self.command_button(
-                format!("container-stop-{name}"),
-                IconName::Stop,
-                "Stop",
-                engine,
-                vec!["stop".into(), name.clone()],
-                cx,
-            ));
-        } else {
-            actions.push(self.command_button(
-                format!("container-start-{name}"),
-                IconName::PlayOutlined,
-                "Start",
-                engine,
-                vec!["start".into(), name.clone()],
-                cx,
-            ));
-        }
-        let color = if container.is_running() {
-            Color::Success
-        } else {
-            Color::Muted
-        };
-        row(
-            format!("container-{name}"),
-            Some(color),
-            name,
-            format!("{} · {}", container.status, container.image),
-        )
-        .end_slot_on_hover(h_flex().children(actions))
-        .into_any_element()
     }
 
     fn render_kubernetes(

@@ -35,9 +35,10 @@ pub struct Docker {
     pub engine: &'static str,
     pub compose: bool,
     pub containers: Vec<Container>,
+    pub images: Result<Vec<crate::docker::Image>, SharedString>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Container {
     #[serde(
         rename = "Name",
@@ -299,46 +300,59 @@ async fn probe_docker(executor: &BackgroundExecutor, root: &Path) -> Probe<Docke
     if !(compose || dockerfile) {
         return None;
     }
-    let engine = ["docker", "podman"]
+    let Some(engine) = ["docker", "podman"]
         .into_iter()
-        .find(|engine| installed(engine))?;
-    let output = match (engine, compose) {
-        ("docker", true) => {
-            run(
-                executor,
-                root,
-                engine,
-                &["compose", "ps", "--all", "--format", "json"],
-            )
-            .await
-        }
-        // `podman compose ps` depends on the installed provider; the project label is stable.
-        (_, true) => {
-            let filter = format!("label=com.docker.compose.project={}", compose_project(root));
-            run(
-                executor,
-                root,
-                engine,
-                &[
-                    "ps",
-                    "--all",
-                    "--filter",
-                    filter.as_str(),
-                    "--format",
-                    "json",
-                ],
-            )
-            .await
-        }
-        (_, false) => run(executor, root, engine, &["ps", "--format", "json"]).await,
+        .find(|engine| installed(engine))
+    else {
+        return Some(Err(
+            "Install Docker or Podman to manage the containers".into()
+        ));
     };
+    let containers = async {
+        match (engine, compose) {
+            ("docker", true) => {
+                run(
+                    executor,
+                    root,
+                    engine,
+                    &["compose", "ps", "--all", "--format", "json"],
+                )
+                .await
+            }
+            // `podman compose ps` depends on the installed provider; the project label is stable.
+            (_, true) => {
+                let filter = format!("label=com.docker.compose.project={}", compose_project(root));
+                run(
+                    executor,
+                    root,
+                    engine,
+                    &[
+                        "ps",
+                        "--all",
+                        "--filter",
+                        filter.as_str(),
+                        "--format",
+                        "json",
+                    ],
+                )
+                .await
+            }
+            (_, false) => run(executor, root, engine, &["ps", "--format", "json"]).await,
+        }
+    };
+    let images = run(executor, root, engine, &["images", "--format", "json"]);
+    let (containers, images) = futures::join!(containers, images);
+    let images = images
+        .and_then(|output| crate::docker::parse_images(&output, chrono::Utc::now()))
+        .map_err(to_shared);
     Some(
-        output
+        containers
             .and_then(|output| parse_containers(&output))
             .map(|containers| Docker {
                 engine,
                 compose,
                 containers,
+                images,
             })
             .map_err(to_shared),
     )

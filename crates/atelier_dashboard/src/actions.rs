@@ -16,7 +16,7 @@ use crate::{
     security::Finding,
 };
 
-fn terminal_entry(
+pub(crate) fn terminal_entry(
     menu: ContextMenu,
     panel: &WeakEntity<DashboardPanel>,
     label: impl Into<SharedString>,
@@ -31,7 +31,7 @@ fn terminal_entry(
     })
 }
 
-fn panel_entry(
+pub(crate) fn panel_entry(
     menu: ContextMenu,
     panel: &WeakEntity<DashboardPanel>,
     label: impl Into<SharedString>,
@@ -45,7 +45,7 @@ fn panel_entry(
     })
 }
 
-fn menu_button(id: String) -> IconButton {
+pub(crate) fn menu_button(id: String) -> IconButton {
     IconButton::new(SharedString::from(id), IconName::Ellipsis)
         .icon_size(IconSize::Small)
         .icon_color(Color::Muted)
