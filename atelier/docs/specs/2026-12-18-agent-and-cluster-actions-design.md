@@ -5,7 +5,7 @@ Status: approved direction, awaiting spec review
 
 ## Goal
 
-The AI agent in Atelier (Claude Code through ACP first) knows it runs inside Atelier and uses the DevOps skills that ship with Atelier. Security findings and failing workloads go to the agent in one click. The Kubernetes and Helm tabs offer the actions people need, with visible labels.
+The AI agent in Atelier (Claude Code through ACP first) knows it runs inside Atelier and uses the DevOps skills that ship with Atelier. Security findings and failing workloads go to the agent in one click, with everything needed to investigate. The Kubernetes, Helm and container tabs cover the daily actions with visible labels, and nothing changes a production cluster by accident.
 
 ## Scope
 
@@ -13,11 +13,13 @@ In scope:
 
 1. Agent context at session start.
 2. DevOps skills bundled with Atelier, enabled by a first-start question.
-3. "Send to agent" on security findings and on failing workloads.
-4. Kubernetes actions: describe, events, exec, port-forward, through a labelled menu.
-5. Helm: deploy the chart of the open project, with confirmation.
+3. "Send to agent" on security findings, and an incident bundle for failing workloads.
+4. Kubernetes actions through a labelled menu, and apply of the open manifest.
+5. Full Helm lifecycle: dependencies, package, push, pull, deploy, values, upgrade, rollback, uninstall.
+6. Container images: build, tag, push.
+7. Production guard on every action that changes a cluster or a registry.
 
-Out of scope: an MCP server, scaling replicas, editing cluster resources.
+Out of scope: an MCP server, scaling replicas, the ideas in [`../ideas.md`](../ideas.md).
 
 ## 1. Agent context
 
@@ -45,24 +47,52 @@ The text is built by one pure function (`agent_context(&Snapshot, &Settings) -> 
 - Each security finding gets "Send to agent". Each workload that is not ready gets "Ask the agent why".
 - The action opens a new thread in the agent panel (`new_agent_thread_with_external_source_prompt`) with a prompt built by a pure function:
   - finding: file and line, rule or CVE, severity, installed and fixed versions, the instruction "propose a fix";
-  - workload: context, namespace, kind and name, ready count, the instruction "find why it is not ready, using kubectl describe and events".
+  - workload (incident bundle): context, namespace, kind and name, ready count, the last 100 log lines of each failing pod (and of its previous container when it restarted), the recent events, the describe output, the image running, the Helm release and revision when there is one, the current commit of the project, and the instruction "find why it is not ready and propose a fix". Atelier gathers these with kubectl before opening the thread; a part that fails is replaced by its error message.
 - The thread is not sent automatically: the user reads it and presses Enter.
 
 ## 4. Kubernetes actions
 
 - Every workload row gets a "⋯" button, also opened by right click, with labelled entries: Follow logs, Describe, Events, Shell in a pod, Port-forward, Rollout restart, Ask the agent why.
 - Describe, events, exec and port-forward open in the terminal, like logs today. Exec runs `kubectl exec -it <kind>/<name> -- sh`. Port-forward uses the first container port of the workload (read by the probe); a workload without a declared port does not show the entry.
-- Rollout restart moves into the menu.
+- Rollout restart moves into the menu and goes through the production guard.
+- Apply: when the open file is a Kubernetes manifest, the Kubernetes tab shows "Apply this file". It runs `kubectl diff -f`, shows the diff, then `kubectl apply -f` after confirmation.
 
-## 5. Helm deploy
+## 5. Helm
 
-- When the project has a chart, the Helm tab shows "Deploy chart".
-- A small modal asks for the release name (default: chart name), the namespace (default: the selected namespace) and the values file (the chart's `values*.yaml` files).
-- The modal shows the exact `helm upgrade --install` command and runs it in the terminal only after "Deploy" is clicked.
+The project's chart (when `Chart.yaml` is found):
+
+- Lint (exists).
+- Update dependencies (`helm dependency update`), shown when `Chart.yaml` declares dependencies.
+- Package (`helm package`), to the chart's folder.
+- Push (`helm push <tgz> oci://<registry>`). The registry is asked the first time and remembered by Atelier per project in its own key-value store, never written to the project. When the push fails with an authentication error, Atelier offers `helm registry login <registry>` in the terminal.
+- Deploy (`helm upgrade --install`): a modal asks for the release name (default: chart name), the namespace (default: the selected namespace) and the values file (the chart's `values*.yaml`). It shows the exact command, then runs it in the terminal after "Deploy".
+
+Installed releases, in each release's "⋯" menu:
+
+- History and rollback (exist).
+- Show applied values (`helm get values`), in a read-only buffer.
+- Upgrade to another chart version: a modal with the chart reference and version.
+- Uninstall: confirmation by typing the release name.
+
+Pull: "Pull a chart" asks for an `oci://` or repository reference and a target folder, then runs `helm pull <ref> --untar --untardir <folder>`.
+
+## 6. Container images
+
+When the project has a `Dockerfile` (or `Containerfile`), the containers tab shows:
+
+- Build: `<engine> build -t <image>:<short commit> .`, the image name asked the first time and remembered like the Helm registry.
+- Push: `<engine> push <image>:<short commit>`, through the production guard when the registry name contains "prod".
+
+## 7. Production guard
+
+- A context is production when its name (Kubernetes context, Helm release namespace, registry) contains `prod` or `prd`, or matches the list in setting `atelier.production_patterns`.
+- The current Kubernetes context is always shown in the panel header, in red when it is production.
+- Every action that changes something (restart, apply, deploy, upgrade, rollback, uninstall, push) asks for confirmation. On production, the confirmation asks to type the context name.
+- The agent context (section 1) states the rule: on a production context, the agent only reads, and changes need the user's explicit approval.
 
 ## Testing
 
-- Unit tests for every pure builder: agent context, skills index and ordering, agent prompts, kubectl and helm commands, container port parsing.
+- Unit tests for every pure builder: agent context, skills index and ordering, agent prompts and incident bundle, kubectl, helm and image commands, container port parsing, production detection.
 - `just test`, `just clippy`, then a manual check on a real cluster before release.
 
 ## Delivery
@@ -70,5 +100,6 @@ The text is built by one pure function (`agent_context(&Snapshot, &Settings) -> 
 One branch, three releases, each testable on its own:
 
 1. Agent context and bundled skills (sections 1 and 2).
-2. Send to agent (section 3).
-3. Kubernetes and Helm actions (sections 4 and 5).
+2. Production guard and send to agent with the incident bundle (sections 7 and 3).
+3. Kubernetes actions and full Helm (sections 4 and 5).
+4. Container images (section 6).
