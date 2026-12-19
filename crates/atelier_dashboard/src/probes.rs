@@ -733,9 +733,9 @@ async fn probe_terraform(executor: &BackgroundExecutor, root: &Path) -> Probe<Te
             .await
             .map(|output| crate::terraform::parse_workspaces(&output))
             .unwrap_or_default();
-        let resources = run(executor, root, binary, &["state", "list"])
+        let resources = run(executor, root, binary, &["show", "-json"])
             .await
-            .map(|output| crate::terraform::parse_state_list(&output))
+            .and_then(|output| crate::terraform::parse_state_show(&output))
             .map_err(to_shared);
         (workspaces, resources)
     } else {

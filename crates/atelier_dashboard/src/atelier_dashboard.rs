@@ -13,6 +13,8 @@ mod kube_actions;
 mod launcher;
 mod live;
 mod log_view;
+mod map;
+mod map_view;
 mod motion;
 mod nav_bar;
 mod pipeline;
@@ -61,6 +63,8 @@ actions!(
         ToggleAgentSkills,
         /// Shows the animated diagram of the project's CI/CD pipeline.
         ShowPipeline,
+        /// Shows the map of the project's whole DevOps chain, with what to fix, add or remove.
+        ShowMap,
     ]
 );
 
@@ -90,6 +94,7 @@ pub fn init(cx: &mut App) {
         });
         workspace.register_action(open_tool);
         workspace.register_action(show_pipeline);
+        workspace.register_action(show_map);
         workspace.register_action(|workspace, _: &ToggleLauncher, _, cx| {
             if let Some(launcher) = workspace.status_bar().read(cx).item_of_type::<Launcher>() {
                 launcher.update(cx, |launcher, cx| launcher.toggle(cx));
@@ -132,6 +137,30 @@ fn show_pipeline(
     let handle = cx.weak_entity();
     workspace.toggle_modal(window, cx, |_, cx| {
         pipeline_view::PipelineModal::new(handle, root, cx)
+    });
+}
+
+fn show_map(
+    workspace: &mut Workspace,
+    _: &ShowMap,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    // As for the pipeline: read the project directly, the workspace is being updated.
+    let project = workspace.project().read(cx);
+    let Some(root) = project
+        .is_local()
+        .then(|| project.first_project_directory(cx))
+        .flatten()
+    else {
+        return;
+    };
+    let Some(state) = devops_state(workspace, cx) else {
+        return;
+    };
+    let handle = cx.weak_entity();
+    workspace.toggle_modal(window, cx, |_, cx| {
+        map_view::MapModal::new(handle, state, root, cx)
     });
 }
 
@@ -397,7 +426,20 @@ impl DashboardPanel {
                     }),
             )
             .child(
-                h_flex().children(actions).child(
+                h_flex()
+                    .child(
+                        Button::new("atelier-show-map", "Map")
+                            .label_size(LabelSize::Small)
+                            .start_icon(Icon::new(IconName::Blocks).size(IconSize::XSmall))
+                            .tooltip(Tooltip::text(
+                                "The whole DevOps chain: what is in place, to fix, to add, to remove",
+                            ))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(ShowMap.boxed_clone(), cx)
+                            }),
+                    )
+                    .children(actions)
+                    .child(
                     IconButton::new("atelier-dashboard-refresh", IconName::RotateCw)
                         .icon_size(IconSize::Small)
                         .icon_color(Color::Muted)

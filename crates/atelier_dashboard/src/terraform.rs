@@ -19,9 +19,162 @@ pub struct StateResource {
     pub module: Option<String>,
     pub kind: String,
     pub name: String,
+    /// The address to reach a machine at, read from its attributes in the state.
+    pub ip: Option<String>,
+    /// Its `name` attribute or `Name` tag, to match an Ansible host.
+    pub label: Option<String>,
+}
+
+/// Parses `show -json` (the whole state): every resource with its IP and label.
+pub fn parse_state_show(show_json: &str) -> anyhow::Result<Vec<StateResource>> {
+    let state: Value = serde_json::from_str(show_json)?;
+    let mut resources = Vec::new();
+    collect_resources(&state["values"]["root_module"], &mut resources);
+    Ok(resources)
+}
+
+fn collect_resources(module: &Value, resources: &mut Vec<StateResource>) {
+    for resource in module["resources"].as_array().into_iter().flatten() {
+        let Some(address) = resource["address"].as_str() else {
+            continue;
+        };
+        let Some(mut parsed) = parse_address(address) else {
+            continue;
+        };
+        let values = &resource["values"];
+        parsed.ip = find_ip(values);
+        parsed.label = scalar(&values["name"])
+            .or_else(|| scalar(&values["tags"]["Name"]))
+            .or_else(|| scalar(&values["input"]["name"]));
+        resources.push(parsed);
+    }
+    for child in module["child_modules"].as_array().into_iter().flatten() {
+        collect_resources(child, resources);
+    }
+}
+
+const IP_KEYS: [&str; 9] = [
+    "public_ip",
+    "ipv4_address",
+    "access_ip_v4",
+    "default_ipv4_address",
+    "nat_ip",
+    "ip_address",
+    "public_ip_address",
+    "private_ip",
+    "private_ip_address",
+];
+
+/// The first IPv4 address under a well-known key, public addresses first, nested blocks included.
+fn find_ip(values: &Value) -> Option<String> {
+    for key in IP_KEYS {
+        if let Some(ip) = values[key].as_str().filter(|ip| is_ipv4(ip)) {
+            return Some(ip.to_string());
+        }
+    }
+    let children: Vec<&Value> = match values {
+        Value::Object(map) => map.values().collect(),
+        Value::Array(items) => items.iter().collect(),
+        _ => return None,
+    };
+    children
+        .into_iter()
+        .filter(|child| child.is_object() || child.is_array())
+        .find_map(find_ip)
+}
+
+fn is_ipv4(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('.').collect();
+    parts.len() == 4 && parts.iter().all(|part| part.parse::<u8>().is_ok())
+}
+
+/// Resource types that are machines one can SSH into.
+pub fn is_machine(kind: &str) -> bool {
+    const MACHINES: [&str; 12] = [
+        "aws_instance",
+        "google_compute_instance",
+        "azurerm_linux_virtual_machine",
+        "azurerm_virtual_machine",
+        "digitalocean_droplet",
+        "hcloud_server",
+        "linode_instance",
+        "vultr_instance",
+        "scaleway_instance_server",
+        "openstack_compute_instance_v2",
+        "proxmox_vm_qemu",
+        "libvirt_domain",
+    ];
+    MACHINES.contains(&kind) || kind == "proxmox_virtual_environment_vm"
+}
+
+/// Resource types that hold data: destroying one loses it.
+pub fn is_stateful(kind: &str) -> bool {
+    [
+        "db_instance",
+        "rds_cluster",
+        "sql_database",
+        "sql_database_instance",
+        "s3_bucket",
+        "storage_bucket",
+        "storage_account",
+        "ebs_volume",
+        "compute_disk",
+        "managed_disk",
+        "dynamodb_table",
+        "elasticache",
+        "efs_file_system",
+        "volume",
+        "database",
+    ]
+    .iter()
+    .any(|pattern| kind.ends_with(pattern) || kind.contains(&format!("_{pattern}_")))
+}
+
+/// What the configuration itself says, read from the `.tf` files' text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConfigFacts {
+    pub remote_backend: bool,
+    pub pinned_version: bool,
+    /// `type.name` of resources with `prevent_destroy = true`.
+    pub protected: Vec<String>,
+}
+
+pub fn config_facts(files: &[String]) -> ConfigFacts {
+    let mut facts = ConfigFacts::default();
+    for text in files {
+        let mut current: Option<String> = None;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            let words: Vec<&str> = trimmed.split_whitespace().collect();
+            if !line.starts_with(char::is_whitespace) && !trimmed.is_empty() {
+                current = match words.as_slice() {
+                    ["resource", kind, name, ..] => Some(format!(
+                        "{}.{}",
+                        kind.trim_matches('"'),
+                        name.trim_matches('"')
+                    )),
+                    _ => None,
+                };
+            }
+            if words.first() == Some(&"backend") || trimmed.starts_with("cloud {") {
+                facts.remote_backend = true;
+            }
+            if trimmed.starts_with("required_version") {
+                facts.pinned_version = true;
+            }
+            let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+            if compact.starts_with("prevent_destroy=true")
+                && let Some(current) = &current
+            {
+                facts.protected.push(current.clone());
+            }
+        }
+    }
+    facts
 }
 
 /// Parses `state list`: one address per line, `data.` sources included.
+#[cfg(test)]
 pub fn parse_state_list(output: &str) -> Vec<StateResource> {
     output
         .lines()
@@ -50,6 +203,8 @@ fn parse_address(address: &str) -> Option<StateResource> {
         module: (!modules.is_empty()).then(|| modules.join(".")),
         kind,
         name,
+        ip: None,
+        label: None,
     })
 }
 
@@ -366,7 +521,7 @@ pub fn find_declaration(root: &Path, address: &str) -> Option<(PathBuf, u32)> {
     })
 }
 
-fn tf_files(dir: &Path, depth: usize) -> Vec<PathBuf> {
+pub(crate) fn tf_files(dir: &Path, depth: usize) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -459,6 +614,40 @@ module.vpc.module.nat.aws_eip.this
     }
 
     const SHOW_STATE: &str = r#"{"format_version":"1.0","terraform_version":"1.9.5","values":{"root_module":{"resources":[{"address":"aws_instance.web[0]","mode":"managed","type":"aws_instance","name":"web","index":0,"values":{"id":"i-0abc","ami":"ami-123","instance_type":"t3.micro","tags":{"Name":"web","env":"dev"},"user_data":null}}],"child_modules":[{"address":"module.vpc","resources":[{"address":"module.vpc.aws_subnet.public_a","type":"aws_subnet","name":"public_a","values":{"cidr_block":"10.0.1.0/24","map_public_ip_on_launch":true}}]}]}}}"#;
+
+    #[test]
+    fn reads_machines_from_the_state() {
+        let show = r#"{"values":{"root_module":{"resources":[
+{"address":"aws_instance.web","type":"aws_instance","name":"web","values":{"private_ip":"10.0.1.5","public_ip":"203.0.113.7","tags":{"Name":"web-1"}}},
+{"address":"google_compute_instance.api","type":"google_compute_instance","name":"api","values":{"name":"api-1","network_interface":[{"network_ip":"10.1.0.2","access_config":[{"nat_ip":"198.51.100.4"}]}]}},
+{"address":"aws_s3_bucket.logs","type":"aws_s3_bucket","name":"logs","values":{"bucket":"logs"}}]}}}"#;
+        let resources = parse_state_show(show).unwrap();
+        assert_eq!(resources[0].ip.as_deref(), Some("203.0.113.7"));
+        assert_eq!(resources[0].label.as_deref(), Some("web-1"));
+        assert_eq!(resources[1].ip.as_deref(), Some("198.51.100.4"));
+        assert_eq!(resources[1].label.as_deref(), Some("api-1"));
+        assert_eq!(resources[2].ip, None);
+        assert!(is_machine("aws_instance") && !is_machine("aws_s3_bucket"));
+        assert!(is_stateful("aws_s3_bucket") && is_stateful("aws_db_instance"));
+        assert!(!is_stateful("aws_instance"));
+        assert!(
+            parse_state_show(r#"{"format_version":"1.0"}"#)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn reads_config_facts() {
+        let main = "terraform {\n  required_version = \">= 1.6\"\n  backend \"s3\" {}\n}\n\nresource \"aws_db_instance\" \"main\" {\n  lifecycle {\n    prevent_destroy = true\n  }\n}\nresource \"aws_s3_bucket\" \"logs\" {}\n".to_string();
+        let facts = config_facts(&[main]);
+        assert!(facts.remote_backend && facts.pinned_version);
+        assert_eq!(facts.protected, ["aws_db_instance.main"]);
+        assert_eq!(
+            config_facts(&["resource \"a\" \"b\" {}".into()]),
+            ConfigFacts::default()
+        );
+    }
 
     #[test]
     fn builds_a_resource_card() {

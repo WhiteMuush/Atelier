@@ -70,6 +70,28 @@ pub fn find_playbooks(root: &Path) -> Vec<String> {
     playbooks
 }
 
+/// The `hosts:` value of every play of a playbook.
+pub fn playbook_hosts(text: &str) -> Vec<String> {
+    let Ok(serde_yaml::Value::Sequence(plays)) = serde_yaml::from_str::<serde_yaml::Value>(text)
+    else {
+        return Vec::new();
+    };
+    plays
+        .iter()
+        .filter_map(|play| match play.get("hosts")? {
+            serde_yaml::Value::String(hosts) => Some(hosts.clone()),
+            serde_yaml::Value::Sequence(hosts) => Some(
+                hosts
+                    .iter()
+                    .filter_map(|host| host.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
 /// A playbook is a YAML list of plays: mappings with `hosts`, or imports of other playbooks.
 fn is_playbook(text: &str) -> bool {
     let Ok(serde_yaml::Value::Sequence(plays)) = serde_yaml::from_str::<serde_yaml::Value>(text)
@@ -205,13 +227,38 @@ impl Inventory {
     }
 
     fn hosts_of(&self, pattern: &str) -> Vec<String> {
-        if pattern == "all" {
+        if pattern == "all" || pattern == "*" {
             return self.hostvars.keys().cloned().collect();
         }
         if let Some((_, hosts)) = self.groups.iter().find(|(name, _)| name == pattern) {
             return hosts.clone();
         }
         vec![pattern.to_string()]
+    }
+
+    /// The inventory hosts a play's `hosts:` value targets (`a:b`, `a,b`, `!c` and `&d` read
+    /// as a plain union, which is enough to draw links).
+    pub fn targeted(&self, patterns: &[String]) -> Vec<String> {
+        let mut hosts = BTreeSet::new();
+        for pattern in patterns {
+            for part in pattern.split([':', ',']) {
+                let part = part.trim();
+                if part.is_empty() || part.starts_with('!') {
+                    continue;
+                }
+                let part = part.trim_start_matches('&');
+                for host in self.hosts_of(part) {
+                    if self.hostvars.contains_key(&host) {
+                        hosts.insert(host);
+                    }
+                }
+            }
+        }
+        hosts.into_iter().collect()
+    }
+
+    pub fn var_of(&self, host: &str, key: &str) -> Option<String> {
+        self.var(host, key)
     }
 
     /// The production name the user must type before acting on `pattern` (a host, a group or
@@ -459,6 +506,16 @@ mod tests {
             card.last().unwrap(),
             &("groups".into(), "staging, webservers".into())
         );
+    }
+
+    #[test]
+    fn resolves_play_targets() {
+        let inventory = parse_inventory(INVENTORY).unwrap();
+        let hosts = playbook_hosts("- hosts: webservers:databases\n  tasks: []\n- hosts: [lab]\n");
+        assert_eq!(hosts, ["webservers:databases", "lab"]);
+        assert_eq!(inventory.targeted(&hosts), ["db1", "lab", "web1", "web2"]);
+        assert_eq!(inventory.targeted(&["all:!db1".into()]).len(), 4);
+        assert!(inventory.targeted(&["nothing".into()]).is_empty());
     }
 
     #[test]

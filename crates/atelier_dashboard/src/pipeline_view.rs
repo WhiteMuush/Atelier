@@ -866,7 +866,7 @@ impl PipelineModal {
     }
 }
 
-fn bezier(
+pub(crate) fn bezier(
     a: Point<Pixels>,
     b: Point<Pixels>,
     c: Point<Pixels>,
