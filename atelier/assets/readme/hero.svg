@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 440" width="1280" height="440" role="img" aria-label="Atelier, your DevOps workshop">
+  <defs>
+    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="1" fill="#FAFAFA" opacity=".09"/>
+    </pattern>
+    <radialGradient id="fade" cx="50%" cy="40%" r="60%">
+      <stop offset="0" stop-color="#fff"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="m"><rect width="1280" height="440" fill="url(#fade)"/></mask>
+    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#FAFAFA" stop-opacity=".10"/>
+      <stop offset="1" stop-color="#FAFAFA" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="trail" x1="0" x2="1">
+      <stop offset="0" stop-color="#FAFAFA" stop-opacity="0"/>
+      <stop offset="1" stop-color="#FAFAFA" stop-opacity=".9"/>
+    </linearGradient>
+    <clipPath id="card"><rect width="1280" height="440" rx="24"/></clipPath>
+  </defs>
+  <style>
+    .sans{font-family:ui-sans-serif,-apple-system,"Segoe UI",Inter,Helvetica,Arial,sans-serif}
+    .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+    .up{opacity:0;animation:up .9s cubic-bezier(.16,1,.3,1) both}
+    @keyframes up{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+    .draw{stroke-dasharray:1;stroke-dashoffset:1;animation:draw 1.2s cubic-bezier(.65,0,.35,1) forwards}
+    @keyframes draw{to{stroke-dashoffset:0}}
+    .fillin{fill-opacity:0;animation:fillin .6s ease-out 1s forwards}
+    @keyframes fillin{to{fill-opacity:1}}
+    .glow{animation:breathe 6s ease-in-out infinite;transform-origin:640px 110px}
+    @keyframes breathe{0%,100%{opacity:.6;transform:scale(1)}50%{opacity:1;transform:scale(1.12)}}
+    .spark{opacity:0;animation:travel 5s linear 1.8s infinite}
+    @keyframes travel{0%{opacity:0;transform:translateX(0)}4%{opacity:1}76%{opacity:1}80%{opacity:0;transform:translateX(800px)}100%{opacity:0;transform:translateX(800px)}}
+    .node{animation:ping 5s linear infinite}
+    @keyframes ping{0%{fill:#FAFAFA;r:4.5px}14%{fill:#3A3A40;r:3px}100%{fill:#3A3A40;r:3px}}
+    .lbl{animation:lbl 5s linear infinite}
+    @keyframes lbl{0%{fill:#FAFAFA}14%{fill:#6B6B73}100%{fill:#6B6B73}}
+    @media (prefers-reduced-motion:reduce){*{animation:none!important;opacity:1!important;stroke-dashoffset:0!important;fill-opacity:1!important}.spark{opacity:0!important}}
+  </style>
+
+  <g clip-path="url(#card)">
+    <rect width="1280" height="440" fill="#0B0B0D"/>
+    <rect width="1280" height="440" fill="url(#dots)" mask="url(#m)"/>
+    <ellipse class="glow" cx="640" cy="110" rx="260" ry="150" fill="url(#glow)"/>
+  </g>
+  <rect x=".5" y=".5" width="1279" height="439" rx="23.5" fill="none" stroke="#1F1F23"/>
+
+  <g transform="translate(604 62) scale(.6)">
+    <rect class="draw" pathLength="1" x="1" y="1" width="118" height="118" rx="27" fill="none" stroke="#3A3A40" stroke-width="2"/>
+    <path class="draw fillin" pathLength="1" d="M52 26h16l28 68H80L60 44 40 94H24z" fill="#FAFAFA" stroke="#FAFAFA" stroke-width="1.5" stroke-linejoin="round" style="animation:draw 1.2s cubic-bezier(.65,0,.35,1) .2s forwards,fillin .6s ease-out 1s forwards"/>
+  </g>
+
+  <text class="sans up" x="640" y="214" text-anchor="middle" font-size="60" font-weight="600" letter-spacing="-1.5" fill="#FAFAFA" style="animation-delay:.7s">Atelier</text>
+  <text class="sans up" x="640" y="256" text-anchor="middle" font-size="20" fill="#8A8A93" style="animation-delay:.9s">Your DevOps workshop. Free, fast, and your code never leaves your machine.</text>
+
+  <g class="up" style="animation-delay:1.2s">
+    <line x1="240" y1="350" x2="1040" y2="350" stroke="#26262B" stroke-width="1.5"/>
+    <g class="mono" font-size="13" text-anchor="middle" letter-spacing="1">
+      <circle class="node" cx="240"  cy="350" r="3" fill="#3A3A40" style="animation-delay:1.8s"/>
+      <circle class="node" cx="400"  cy="350" r="3" fill="#3A3A40" style="animation-delay:2.6s"/>
+      <circle class="node" cx="560"  cy="350" r="3" fill="#3A3A40" style="animation-delay:3.4s"/>
+      <circle class="node" cx="720"  cy="350" r="3" fill="#3A3A40" style="animation-delay:4.2s"/>
+      <circle class="node" cx="880"  cy="350" r="3" fill="#3A3A40" style="animation-delay:5.0s"/>
+      <circle class="node" cx="1040" cy="350" r="3" fill="#3A3A40" style="animation-delay:5.8s"/>
+      <text class="lbl" x="240"  y="380" fill="#6B6B73" style="animation-delay:1.8s">GIT</text>
+      <text class="lbl" x="400"  y="380" fill="#6B6B73" style="animation-delay:2.6s">CI/CD</text>
+      <text class="lbl" x="560"  y="380" fill="#6B6B73" style="animation-delay:3.4s">CONTAINERS</text>
+      <text class="lbl" x="720"  y="380" fill="#6B6B73" style="animation-delay:4.2s">TERRAFORM</text>
+      <text class="lbl" x="880"  y="380" fill="#6B6B73" style="animation-delay:5.0s">KUBERNETES</text>
+      <text class="lbl" x="1040" y="380" fill="#6B6B73" style="animation-delay:5.8s">SECURITY</text>
+    </g>
+    <g class="spark">
+      <rect x="160" y="349" width="80" height="2" rx="1" fill="url(#trail)"/>
+      <circle cx="240" cy="350" r="2.5" fill="#FAFAFA"/>
+    </g>
+  </g>
+</svg>

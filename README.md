@@ -1,27 +1,48 @@
-> [!IMPORTANT]
-> Remove this line to confirm you've reviewed this PR before submitting.
-<img src="atelier/assets/logo.svg" width="80" align="left" alt="Atelier logo" />
+<p align="center">
+  <img src="atelier/assets/readme/hero.svg" width="100%" alt="Atelier, your DevOps workshop. Free, fast, and your code never leaves your machine." />
+</p>
 
-### Atelier
+<p align="center">
+  <a href="LICENSE-GPL"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-2E2E33?style=flat-square&labelColor=0B0B0D" alt="License GPL-3.0-or-later" /></a>
+  <img src="https://img.shields.io/badge/written_in-Rust-2E2E33?style=flat-square&labelColor=0B0B0D" alt="Written in Rust" />
+  <img src="https://img.shields.io/badge/platform-Linux_x86__64-2E2E33?style=flat-square&labelColor=0B0B0D" alt="Linux x86_64" />
+</p>
 
-**Your DevOps workshop. Free, fast, and your code never leaves your machine.**
+<p align="center">
+  A free and open source code editor written in Rust, built for DevOps and DevSecOps.<br />
+  Kubernetes, CI/CD, git and forges, Terraform, Ansible, containers and security scanning,<br />
+  gathered in one window instead of a dozen tools.
+</p>
 
-<br clear="all" />
+<br />
 
-Atelier is a free and open source code editor written in Rust, built for
-DevOps and DevSecOps work. It gathers in one window what is usually spread
-across a dozen tools: Kubernetes, CI/CD, git and forges, Terraform,
-Ansible, containers and security scanning.
+<p align="center">
+  <img src="atelier/assets/readme/pillars.svg" width="100%" alt="Free software: GPL-3.0-or-later. Stays on your machine: no telemetry, no account, no update ping, AI off until you pick a provider. DevOps first: the DevOps panel and navigation bar are built in, not plugins." />
+</p>
 
-## Principles
+<br />
 
-- **Free software.** GPL-3.0-or-later. Use it, study it, change it, share
-  it. Any shared modified version stays free.
-- **Nothing leaves your machine without you.** No telemetry, no crash
-  upload, no account, no background update check. AI is off until you
-  turn it on and pick a provider.
-- **DevOps first.** The DevOps panel and navigation bar are built in, not
-  plugins.
+## See it in action
+
+**The map.** The whole DevOps chain of your project as one diagram: pipeline, image, Ansible, Terraform state and servers. Drag to move around, click a card to see what to fix, add or remove.
+
+<p align="center">
+  <img src="atelier/assets/readme/demo-map.webp" width="100%" alt="Opening the map of the demo project, dragging across the diagram and selecting the image card" />
+</p>
+
+**The pipeline.** Your CI/CD workflow drawn and simulated step by step, next to a DevSecOps audit that lists the missing scans.
+
+<p align="center">
+  <img src="atelier/assets/readme/demo-pipeline.webp" width="100%" alt="Opening the CI/CD pipeline diagram from a GitHub Actions workflow, with the simulation running and the DevSecOps audit on the side" />
+</p>
+
+**The tools.** One button opens every DevOps panel: CI, Docker, Helm, Terraform, Ansible, Security and Agents.
+
+<p align="center">
+  <img src="atelier/assets/readme/demo-tools.webp" width="100%" alt="Opening the tools launcher and picking the Terraform panel, which lists the state by module" />
+</p>
+
+<sub>Recorded on the demo project with the default theme.</sub>
 
 ## Install a prebuilt release (Linux x86_64)
 
@@ -34,7 +55,8 @@ curl -L https://github.com/WhiteMuush/Atelier/releases/latest/download/atelier-l
 
 Run the same command again to update.
 
-The first time, also add the `atelier` command and the app menu entry:
+<details>
+<summary>First time: add the <code>atelier</code> command and the app menu entry</summary>
 
 ```bash
 mkdir -p ~/.local/bin ~/.local/share/applications
@@ -44,6 +66,8 @@ curl -L https://raw.githubusercontent.com/WhiteMuush/Atelier/main/atelier/build/
         -e "s|@ICON@|$HOME/.local/atelier.app/share/icons/hicolor/512x512/apps/atelier.png|g" \
   > ~/.local/share/applications/dev.atelier.Atelier.desktop
 ```
+
+</details>
 
 ## Build and install from source (Linux)
 
@@ -63,11 +87,9 @@ git repository you are in.
 
 ## Roadmap
 
-| Step | Status |
-|---|---|
-| Foundation: own identity, Zed services removed, audits | in progress |
-| DevOps shell: navigation bar, tabbed DevOps panel | started |
-| Kubernetes, CI/CD, git and forges, Terraform and Ansible, DevSecOps, containers | planned |
+<p align="center">
+  <img src="atelier/assets/readme/roadmap.svg" width="100%" alt="Roadmap. Foundation, in progress: own identity, Zed services removed, audits. DevOps shell, started: navigation bar, tabbed DevOps panel. DevOps tooling, planned: Kubernetes, CI/CD, forges, Terraform, Ansible, DevSecOps, containers." />
+</p>
 
 Design documents live in [`atelier/docs/specs`](atelier/docs/specs).
 
