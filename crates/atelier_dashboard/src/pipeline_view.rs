@@ -457,14 +457,17 @@ impl PipelineModal {
                         || {
                             let period = 2.2;
                             let offset = (edge_index % 3) as f32 * (period / 3.);
-                            ((self.elapsed() + offset) % period) / period
+                            // Particles speed up out of a job and slow down into the next.
+                            crate::motion::ease_in_out_sine(
+                                ((self.elapsed() + offset) % period) / period,
+                            )
                         },
                     )
                 } else {
                     let leave = (column_of[from] as f32 + 0.7) * STEP;
                     let arrive = (column_of[to] as f32 + 0.05) * STEP;
                     (time >= leave && time <= arrive && arrive > leave)
-                        .then(|| (time - leave) / (arrive - leave))
+                        .then(|| crate::motion::ease_in_out_sine((time - leave) / (arrive - leave)))
                 };
                 (start, end, highlighted, progress, color)
             })

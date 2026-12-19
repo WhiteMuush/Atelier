@@ -14,7 +14,7 @@ use workspace::{ItemHandle, StatusItemView};
 
 use crate::{
     OpenTool,
-    motion::{self, BOB_PERIOD, CAPSULE_MS, ITEM_MS, ITEM_STAGGER_MS},
+    motion::{self, BOB_PERIOD, Part},
     state::{DevOpsState, Health},
 };
 
@@ -75,7 +75,7 @@ impl Launcher {
         let wait = if cx.reduce_motion() {
             Duration::ZERO
         } else {
-            Duration::from_secs_f32(motion::total_ms(self.items(cx).len()) / 1000.0)
+            Duration::from_secs_f32(motion::total_ms(self.items(cx).len(), true) / 1000.0)
         };
         self.close_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
@@ -187,7 +187,8 @@ impl Launcher {
     fn render_capsule(&self, items: Vec<Item>, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors();
         let closing = self.phase == Phase::Closing;
-        let total = motion::total_ms(items.len());
+        let count = items.len();
+        let total = motion::total_ms(count, closing);
         let duration = Duration::from_secs_f32(total / 1000.0);
         let still = cx.reduce_motion();
         let generation = self.generation;
@@ -219,7 +220,6 @@ impl Launcher {
                     window.dispatch_action(action.boxed_clone(), cx);
                     this.close(cx);
                 }));
-            let start = index as f32 * ITEM_STAGGER_MS;
             let chip = div().relative().rounded_lg().child(chip);
             if still {
                 return chip.into_any_element();
@@ -228,9 +228,9 @@ impl Launcher {
                 SharedString::from(format!("atelier-chip-{generation}-{index}")),
                 Animation::new(duration),
                 move |this, delta| {
-                    let value = motion::progress(delta, start, ITEM_MS, total, closing);
-                    this.opacity(value.clamp(0., 1.))
-                        .top(px(12. * (1. - value)))
+                    let frame = motion::frame(delta, Part::Item { index, count }, count, closing);
+                    this.opacity(frame.opacity)
+                        .top(px(14. * (1. - frame.position)))
                 },
             )
             .into_any_element()
@@ -249,15 +249,15 @@ impl Launcher {
         if still {
             return capsule.into_any_element();
         }
-        // Played backwards, the capsule leaves last, after its items.
+        // The capsule enters first and leaves last, once its items are half gone.
         capsule
             .with_animation(
                 SharedString::from(format!("atelier-capsule-{generation}")),
                 Animation::new(duration),
                 move |this, delta| {
-                    let value = motion::progress(delta, 0.0, CAPSULE_MS, total, closing);
-                    this.opacity(value.clamp(0., 1.))
-                        .top(px(18. * (1. - value)))
+                    let frame = motion::frame(delta, Part::Capsule, count, closing);
+                    this.opacity(frame.opacity)
+                        .top(px(20. * (1. - frame.position)))
                 },
             )
             .into_any_element()
