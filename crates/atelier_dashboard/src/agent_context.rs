@@ -20,7 +20,7 @@ pub fn instructions(input: &ContextInput) -> String {
     let mut text = String::from(
         "# You are running inside Atelier\n\n\
          Atelier is a DevOps code editor. Next to the editor, its DevOps panel has tabs for CI, \
-         containers (Docker or Podman), Kubernetes, Helm, Terraform and Security (trivy). The user \
+         containers (Docker or Podman), Kubernetes, Helm, Terraform, Ansible and Security (trivy). The user \
          can send you security findings and failing workloads from that panel. Commands you run \
          execute on the user's machine, with the user's credentials.\n",
     );

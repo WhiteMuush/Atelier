@@ -26,6 +26,7 @@ pub struct Snapshot {
     pub docker: Probe<Docker>,
     pub kubernetes: Probe<Kubernetes>,
     pub terraform: Probe<Terraform>,
+    pub ansible: Probe<Ansible>,
     pub helm: Probe<Helm>,
     pub ci: Probe<Vec<CiRun>>,
 }
@@ -144,6 +145,13 @@ pub struct Terraform {
     pub initialized: bool,
     pub workspaces: Vec<(String, bool)>,
     pub resources: Result<Vec<crate::terraform::StateResource>, SharedString>,
+}
+
+pub struct Ansible {
+    /// The `-i` value for every command, when `ansible.cfg` does not name the inventory.
+    pub inventory_arg: Option<String>,
+    pub inventory: Result<crate::ansible::Inventory, SharedString>,
+    pub playbooks: Vec<String>,
 }
 
 pub struct Helm {
@@ -281,7 +289,7 @@ fn is_klog_line(line: &str) -> bool {
         && line.contains("] ")
 }
 
-fn installed(program: &str) -> bool {
+pub fn installed(program: &str) -> bool {
     which::which(program).is_ok()
 }
 
@@ -290,10 +298,11 @@ fn to_shared(error: anyhow::Error) -> SharedString {
 }
 
 pub async fn snapshot(executor: BackgroundExecutor, root: PathBuf) -> Snapshot {
-    let (docker, kubernetes, terraform, helm, ci) = futures::join!(
+    let (docker, kubernetes, terraform, ansible, helm, ci) = futures::join!(
         probe_docker(&executor, &root),
         probe_kubernetes(&executor, &root),
         probe_terraform(&executor, &root),
+        probe_ansible(&executor, &root),
         probe_helm(&executor, &root),
         probe_ci(&executor, &root),
     );
@@ -301,6 +310,7 @@ pub async fn snapshot(executor: BackgroundExecutor, root: PathBuf) -> Snapshot {
         docker,
         kubernetes,
         terraform,
+        ansible,
         helm,
         ci,
     }
@@ -737,6 +747,30 @@ async fn probe_terraform(executor: &BackgroundExecutor, root: &Path) -> Probe<Te
         initialized,
         workspaces,
         resources,
+    }))
+}
+
+async fn probe_ansible(executor: &BackgroundExecutor, root: &Path) -> Probe<Ansible> {
+    if !crate::ansible::is_ansible_project(root) {
+        return None;
+    }
+    if !installed("ansible-inventory") {
+        return Some(Err("Ansible is not installed".into()));
+    }
+    let inventory_arg = crate::ansible::inventory_arg(root);
+    let inventory = run(
+        executor,
+        root,
+        "ansible-inventory",
+        &crate::ansible::inventory_args(inventory_arg.as_deref()),
+    )
+    .await
+    .and_then(|output| crate::ansible::parse_inventory(&output))
+    .map_err(to_shared);
+    Some(Ok(Ansible {
+        inventory_arg,
+        inventory,
+        playbooks: crate::ansible::find_playbooks(root),
     }))
 }
 

@@ -1,6 +1,8 @@
 mod actions;
 mod agent;
 mod agent_context;
+mod ansible;
+mod ansible_view;
 mod ci;
 mod commands;
 mod docker;
@@ -184,6 +186,7 @@ pub struct DashboardPanel {
     next_forward_id: usize,
     images_open: bool,
     terraform: terraform_view::TerraformView,
+    ansible: ansible_view::AnsibleView,
 }
 
 impl DashboardPanel {
@@ -209,6 +212,7 @@ impl DashboardPanel {
                     next_forward_id: 0,
                     images_open: false,
                     terraform: Default::default(),
+                    ansible: Default::default(),
                 }
             }))
         })?
@@ -422,6 +426,7 @@ impl DashboardPanel {
             Tool::Kubernetes => self.render_kubernetes(&snapshot.kubernetes, cx),
             Tool::Helm => self.render_helm(&snapshot.helm, cx),
             Tool::Terraform => self.render_terraform(&snapshot.terraform, cx),
+            Tool::Ansible => self.render_ansible(&snapshot.ansible, cx),
             Tool::Security => self.render_security(cx),
         }
     }

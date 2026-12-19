@@ -23,16 +23,18 @@ pub enum Tool {
     Kubernetes,
     Helm,
     Terraform,
+    Ansible,
     Security,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 6] = [
+    pub const ALL: [Tool; 7] = [
         Tool::Ci,
         Tool::Docker,
         Tool::Kubernetes,
         Tool::Helm,
         Tool::Terraform,
+        Tool::Ansible,
         Tool::Security,
     ];
 
@@ -43,6 +45,7 @@ impl Tool {
             Tool::Kubernetes => "Kubernetes",
             Tool::Helm => "Helm",
             Tool::Terraform => "Terraform",
+            Tool::Ansible => "Ansible",
             Tool::Security => "Security",
         }
     }
@@ -54,6 +57,7 @@ impl Tool {
             Tool::Kubernetes => IconName::Server,
             Tool::Helm => IconName::Blocks,
             Tool::Terraform => IconName::FileCode,
+            Tool::Ansible => IconName::ListTree,
             Tool::Security => IconName::Lock,
         }
     }
@@ -166,6 +170,10 @@ pub fn summary(snapshot: &Snapshot, tool: Tool) -> Option<ToolSummary> {
             } else {
                 Health::Warning
             })),
+        },
+        Tool::Ansible => match snapshot.ansible.as_ref()? {
+            Ok(ansible) if ansible.inventory.is_ok() => Some(ToolSummary::new(Health::Success)),
+            _ => Some(error),
         },
         Tool::Security => None,
     }
