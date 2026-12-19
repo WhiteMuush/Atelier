@@ -17,6 +17,7 @@ mod map;
 mod map_view;
 mod motion;
 mod nav_bar;
+mod pan;
 mod pipeline;
 mod pipeline_view;
 mod probes;

@@ -17,7 +17,9 @@ use workspace::{ModalView, OpenOptions, Workspace};
 use crate::{
     DevOpsState, agent, ansible,
     map::{self, Input, Layer, Map, Node, Status, Target},
-    motion, pipeline,
+    motion,
+    pan::Pan,
+    pipeline,
     pipeline_view::bezier,
     probes::{self, Snapshot},
     terraform,
@@ -63,6 +65,7 @@ pub struct MapModal {
     filter: Filter,
     status: Option<(SharedString, Color)>,
     scroll: ScrollHandle,
+    pan: Pan,
     focus_handle: FocusHandle,
     build_task: Task<()>,
     action_task: Task<()>,
@@ -234,6 +237,7 @@ impl MapModal {
             filter: Filter::All,
             status: None,
             scroll: ScrollHandle::new(),
+            pan: Pan::default(),
             focus_handle: cx.focus_handle(),
             build_task: Task::ready(()),
             action_task: Task::ready(()),
@@ -274,6 +278,9 @@ impl MapModal {
     }
 
     fn select(&mut self, index: usize, event: &ClickEvent, cx: &mut Context<Self>) {
+        if self.pan.take_drag() {
+            return;
+        }
         let modifiers = event.modifiers();
         if modifiers.shift || modifiers.control || modifiers.platform {
             if let Some(position) = self.selected.iter().position(|&i| i == index) {
@@ -726,6 +733,37 @@ impl MapModal {
             .h_full()
             .min_h_0()
             .overflow_scroll()
+            .cursor(if self.pan.dragging() {
+                gpui::CursorStyle::ClosedHand
+            } else {
+                gpui::CursorStyle::OpenHand
+            })
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, event: &gpui::MouseDownEvent, _, _| {
+                    this.pan.press(event.position, &this.scroll)
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+                let pressed = event.pressed_button == Some(gpui::MouseButton::Left);
+                if this.pan.drag(event.position, pressed, &this.scroll) {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
+                    this.pan.release();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
+                    this.pan.release();
+                    cx.notify();
+                }),
+            )
             .track_scroll(&self.scroll)
             .child(
                 div()

@@ -64,6 +64,7 @@ pub struct PipelineModal {
     hovered: Option<usize>,
     loaded_at: Instant,
     scroll: ScrollHandle,
+    pan: crate::pan::Pan,
     focus_handle: FocusHandle,
     mode: Mode,
     live_run: Option<LiveRun>,
@@ -130,6 +131,7 @@ impl PipelineModal {
             hovered: None,
             loaded_at: Instant::now(),
             scroll: ScrollHandle::new(),
+            pan: Default::default(),
             focus_handle: cx.focus_handle(),
             mode: Mode::Simulation,
             live_run: None,
@@ -280,6 +282,10 @@ impl PipelineModal {
     }
 
     fn open_job(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // The click that ends a drag across the diagram opens nothing.
+        if self.pan.take_drag() {
+            return;
+        }
         let Some(Ok(pipeline)) = &self.pipeline else {
             return;
         };
@@ -678,6 +684,37 @@ impl PipelineModal {
             .h_full()
             .min_h_0()
             .overflow_scroll()
+            .cursor(if self.pan.dragging() {
+                gpui::CursorStyle::ClosedHand
+            } else {
+                gpui::CursorStyle::OpenHand
+            })
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, event: &gpui::MouseDownEvent, _, _| {
+                    this.pan.press(event.position, &this.scroll)
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+                let pressed = event.pressed_button == Some(gpui::MouseButton::Left);
+                if this.pan.drag(event.position, pressed, &this.scroll) {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
+                    this.pan.release();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
+                    this.pan.release();
+                    cx.notify();
+                }),
+            )
             .track_scroll(&self.scroll)
             .child(
                 div()
