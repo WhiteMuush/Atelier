@@ -119,7 +119,14 @@ fn show_pipeline(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let Some(root) = devops_state(workspace, cx).and_then(|state| state.read(cx).root(cx)) else {
+    // The workspace is being updated here: read its project directly, not through
+    // `DevOpsState::root`, which reads the workspace entity again and would panic.
+    let project = workspace.project().read(cx);
+    let Some(root) = project
+        .is_local()
+        .then(|| project.first_project_directory(cx))
+        .flatten()
+    else {
         return;
     };
     let handle = cx.weak_entity();
