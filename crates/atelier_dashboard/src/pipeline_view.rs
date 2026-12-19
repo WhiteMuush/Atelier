@@ -675,6 +675,8 @@ impl PipelineModal {
             .id("pipeline-diagram")
             .flex_1()
             .min_w_0()
+            .h_full()
+            .min_h_0()
             .overflow_scroll()
             .track_scroll(&self.scroll)
             .child(
@@ -810,9 +812,12 @@ impl PipelineModal {
     fn render_checks(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let missing = self.checks.iter().filter(|check| !check.passed).count();
         v_flex()
+            .id("pipeline-checks")
             .w(px(290.))
             .flex_none()
             .h_full()
+            .min_h_0()
+            .overflow_y_scroll()
             .p_3()
             .gap_1()
             .border_l_1()
