@@ -25,36 +25,26 @@ use crate::{
     terraform,
 };
 
-const CARD_WIDTH: f32 = 220.;
-const CARD_HEIGHT: f32 = 74.;
-const COLUMN_GAP: f32 = 110.;
-const ROW_GAP: f32 = 16.;
-const PADDING: f32 = 32.;
-const TITLE_HEIGHT: f32 = 30.;
+const METRICS: map::Metrics = map::Metrics {
+    card_w: 220.,
+    card_h: 74.,
+    gap: 14.,
+    header: 34.,
+    zone_gap: 28.,
+    row_gap: 110.,
+    padding: 28.,
+    arc_room: 64.,
+    columns: 3,
+};
 /// Seconds one card takes to spring into place.
 const ENTER: f32 = 0.64;
-
-#[derive(Clone, Copy, PartialEq)]
-enum Filter {
-    All,
-    Problems,
-    Suggestions,
-}
-
-impl Filter {
-    fn shows(self, status: Status) -> bool {
-        match self {
-            Filter::All => true,
-            Filter::Problems => matches!(status, Status::Warning | Status::Error),
-            Filter::Suggestions => matches!(status, Status::Ghost | Status::Remove),
-        }
-    }
-}
 
 pub struct MapModal {
     workspace: WeakEntity<Workspace>,
     state: Entity<DevOpsState>,
     root: PathBuf,
+    /// Everything found; `map` is the part on screen.
+    full: Option<Map>,
     map: Option<Map>,
     engine: &'static str,
     inventory: Option<ansible::Inventory>,
@@ -62,7 +52,8 @@ pub struct MapModal {
     opened: Instant,
     selected: Vec<usize>,
     hovered: Option<usize>,
-    filter: Filter,
+    problems: bool,
+    suggestions: bool,
     status: Option<(SharedString, Color)>,
     scroll: ScrollHandle,
     pan: Pan,
@@ -195,6 +186,17 @@ fn node_icon(node: &Node) -> IconName {
     }
 }
 
+fn zone_icon(node: &Node) -> IconName {
+    match (&node.target, node.layer) {
+        (Target::Resource { .. }, _) => IconName::Hash,
+        (_, Layer::Ci) => IconName::Rerun,
+        (_, Layer::Build) => IconName::Box,
+        (_, Layer::Config) => IconName::ListTree,
+        (_, Layer::Runtime) => IconName::Server,
+        _ => IconName::Blocks,
+    }
+}
+
 fn status_color(status: Status) -> Color {
     match status {
         Status::Ok => Color::Success,
@@ -227,6 +229,7 @@ impl MapModal {
             workspace,
             state,
             root,
+            full: None,
             map: None,
             engine: "docker",
             inventory: None,
@@ -234,7 +237,8 @@ impl MapModal {
             opened: Instant::now(),
             selected: Vec::new(),
             hovered: None,
-            filter: Filter::All,
+            problems: false,
+            suggestions: false,
             status: None,
             scroll: ScrollHandle::new(),
             pan: Pan::default(),
@@ -264,13 +268,24 @@ impl MapModal {
                 .background_spawn(async move { map::build(collect(&root, snapshot.as_deref())) })
                 .await;
             this.update(cx, |this, cx| {
-                // A refresh can shorten the map: drop selections that no longer exist.
-                this.selected.retain(|&index| index < map.nodes.len());
-                this.map = Some(map);
-                cx.notify();
+                this.full = Some(map);
+                this.apply_view(cx);
             })
             .log_err();
         });
+    }
+
+    fn apply_view(&mut self, cx: &mut Context<Self>) {
+        let map = self
+            .full
+            .as_ref()
+            .map(|full| full.view(self.problems, self.suggestions));
+        // A refresh can shorten the map: drop selections that no longer exist.
+        let len = map.as_ref().map_or(0, |map| map.nodes.len());
+        self.selected.retain(|&index| index < len);
+        self.hovered = None;
+        self.map = map;
+        cx.notify();
     }
 
     fn cancel(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
@@ -461,45 +476,8 @@ impl MapModal {
         )
     }
 
-    /// Top-left corner of every card, and the size of the drawing.
-    fn layout(map: &Map) -> (Vec<Point<Pixels>>, Vec<Layer>, Pixels, Pixels) {
-        let layers: Vec<Layer> = Layer::ALL
-            .into_iter()
-            .filter(|layer| map.nodes.iter().any(|node| node.layer == *layer))
-            .collect();
-        let counts: Vec<usize> = layers
-            .iter()
-            .map(|layer| map.nodes.iter().filter(|node| node.layer == *layer).count())
-            .collect();
-        let tallest = counts.iter().copied().max().unwrap_or(1) as f32;
-        let content = tallest * CARD_HEIGHT + (tallest - 1.).max(0.) * ROW_GAP;
-        let mut rows = vec![0usize; layers.len()];
-        let positions = map
-            .nodes
-            .iter()
-            .map(|node| {
-                let column = layers
-                    .iter()
-                    .position(|layer| *layer == node.layer)
-                    .unwrap_or(0);
-                let count = counts[column] as f32;
-                let height = count * CARD_HEIGHT + (count - 1.).max(0.) * ROW_GAP;
-                let top = PADDING + TITLE_HEIGHT + (content - height) / 2.;
-                let row = rows[column];
-                rows[column] += 1;
-                point(
-                    px(PADDING + column as f32 * (CARD_WIDTH + COLUMN_GAP)),
-                    px(top + row as f32 * (CARD_HEIGHT + ROW_GAP)),
-                )
-            })
-            .collect();
-        let width = PADDING * 2. + layers.len() as f32 * (CARD_WIDTH + COLUMN_GAP) - COLUMN_GAP;
-        let height = PADDING * 2. + TITLE_HEIGHT + content;
-        (positions, layers, px(width), px(height))
-    }
-
     fn render_map(&self, map: &Map, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let (positions, layers, width, height) = Self::layout(map);
+        let (rects, width, height) = map.layout(METRICS);
         let elapsed = self.opened.elapsed().as_secs_f32();
         window.request_animation_frame();
         let colors = cx.theme().colors();
@@ -516,73 +494,145 @@ impl MapModal {
                     })
             })
         };
-
-        let column_of = |index: usize| {
-            layers
-                .iter()
-                .position(|layer| *layer == map.nodes[index].layer)
-                .unwrap_or(0)
+        let depth_of = |mut index: usize| {
+            let mut depth = 0;
+            while let Some(parent) = map.nodes[index].parent
+                && depth < map.nodes.len()
+            {
+                index = parent;
+                depth += 1;
+            }
+            depth
         };
-        let edges: Vec<(Point<Pixels>, Point<Pixels>, bool, f32, Hsla)> = map
-            .edges
+        let corner = |rect: map::Rect, fx: f32, fy: f32| {
+            point(px(rect.x + rect.w * fx), px(rect.y + rect.h * fy))
+        };
+
+        // Between zones: one arrow per pair, leaving under the source and landing on top of
+        // the target, or arching over the row when both sit side by side.
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for &(from, to) in &map.edges {
+            let pair = (map.root_of(from), map.root_of(to));
+            if pair.0 != pair.1 && !pairs.contains(&pair) {
+                pairs.push(pair);
+            }
+        }
+        let spread = |index: usize, of: &[usize], key: &dyn Fn(usize) -> f32| {
+            let mut sorted = of.to_vec();
+            sorted.sort_by(|a, b| key(*a).total_cmp(&key(*b)));
+            let position = sorted.iter().position(|&i| i == index).unwrap_or(0);
+            (position as f32 + 1.) / (sorted.len() as f32 + 1.)
+        };
+        type Curve = (Point<Pixels>, Point<Pixels>, Point<Pixels>, Point<Pixels>);
+        let curve_between = |from: map::Rect, to: map::Rect, out_at: f32, in_at: f32| -> Curve {
+            if to.y >= from.y + from.h {
+                let (start, end) = (corner(from, out_at, 1.), corner(to, in_at, 0.));
+                let bend = px(((to.y - from.y - from.h) * 0.5).max(24.));
+                (
+                    start,
+                    start + point(px(0.), bend),
+                    end - point(px(0.), bend),
+                    end,
+                )
+            } else if from.y >= to.y + to.h {
+                let (start, end) = (corner(from, out_at, 0.), corner(to, in_at, 1.));
+                let bend = px(((from.y - to.y - to.h) * 0.5).max(24.));
+                (
+                    start,
+                    start - point(px(0.), bend),
+                    end + point(px(0.), bend),
+                    end,
+                )
+            } else {
+                let (start, end) = (corner(from, out_at, 0.), corner(to, in_at, 0.));
+                let arc = px(METRICS.arc_room * 0.8 + (from.y - to.y).max(0.));
+                (
+                    start,
+                    start - point(px(0.), arc),
+                    end - point(px(0.), arc),
+                    end,
+                )
+            }
+        };
+        let flows: Vec<(Curve, f32)> = pairs
             .iter()
             .enumerate()
-            .filter(|(_, (from, to))| column_of(*from) != column_of(*to))
             .map(|(edge_index, &(from, to))| {
-                let start = positions[from] + point(px(CARD_WIDTH), px(CARD_HEIGHT / 2.));
-                let end = positions[to] + point(px(0.), px(CARD_HEIGHT / 2.));
-                let highlighted = focus.is_some_and(|focus| focus == from || focus == to);
-                let period = 2.6;
+                let outgoing: Vec<usize> =
+                    pairs.iter().filter(|p| p.0 == from).map(|p| p.1).collect();
+                let incoming: Vec<usize> =
+                    pairs.iter().filter(|p| p.1 == to).map(|p| p.0).collect();
+                let x_of = |i: usize| rects[i].x;
+                let curve = curve_between(
+                    rects[from],
+                    rects[to],
+                    spread(to, &outgoing, &x_of),
+                    spread(from, &incoming, &x_of),
+                );
+                let period = 2.8;
                 let offset = (edge_index % 4) as f32 * (period / 4.);
-                let progress = motion::ease_in_out_sine(((elapsed + offset) % period) / period);
-                let color = match map.nodes[to].status {
-                    Status::Error => status_colors.error,
-                    _ => colors.border,
-                };
-                (start, end, highlighted, progress, color)
+                (
+                    curve,
+                    motion::ease_in_out_sine(((elapsed + offset) % period) / period),
+                )
             })
             .collect();
-        let highlight = status_colors.info;
-        // Links draw themselves once both of their cards are in.
-        let reveal = ((elapsed - 0.35) / 0.6).clamp(0., 1.);
-        let edges_layer = canvas(
-            move |_, _, _| (),
-            move |bounds: Bounds<Pixels>, _, window, _| {
-                let origin = bounds.origin;
-                for (start, end, highlighted, progress, color) in &edges {
-                    let (start, end) = (*start + origin, *end + origin);
-                    let bend = px(COLUMN_GAP * 0.55);
-                    let (control_a, control_b) =
-                        (start + point(bend, px(0.)), end - point(bend, px(0.)));
-                    let mut builder = PathBuilder::stroke(px(if *highlighted { 2.5 } else { 1.5 }));
-                    builder.move_to(start);
-                    let steps = 24;
-                    let drawn = (steps as f32 * motion::ease_out_cubic(reveal)).ceil() as usize;
-                    for step in 1..=drawn {
-                        builder.line_to(bezier(
-                            start,
-                            control_a,
-                            control_b,
-                            end,
-                            step as f32 / steps as f32,
-                        ));
-                    }
-                    if drawn > 0
-                        && let Ok(path) = builder.build()
-                    {
-                        let color = if *highlighted { highlight } else { *color };
-                        window.paint_path(path, color.opacity(0.3 + 0.7 * reveal));
-                    }
-                    if reveal >= 1. {
-                        let at = bezier(start, control_a, control_b, end, *progress);
-                        let radius = px(if *highlighted { 4. } else { 3. });
+        // The links of the card under the mouse, drawn over the cards.
+        let focused: Vec<(Curve, f32)> = focus
+            .map(|focus| {
+                map.edges
+                    .iter()
+                    .filter(|(from, to)| *from == focus || *to == focus)
+                    .map(|&(from, to)| {
+                        let period = 1.6;
+                        (
+                            curve_between(rects[from], rects[to], 0.5, 0.5),
+                            motion::ease_in_out_sine((elapsed % period) / period),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let reveal = ((elapsed - 0.45) / 0.6).clamp(0., 1.);
+        let paint = move |curves: &[(Curve, f32)],
+                          color: Hsla,
+                          thickness: f32,
+                          origin: Point<Pixels>,
+                          window: &mut Window| {
+            for ((start, control_a, control_b, end), progress) in curves {
+                let (start, control_a, control_b, end) = (
+                    *start + origin,
+                    *control_a + origin,
+                    *control_b + origin,
+                    *end + origin,
+                );
+                let mut builder = PathBuilder::stroke(px(thickness));
+                builder.move_to(start);
+                let steps = 28;
+                let drawn = (steps as f32 * motion::ease_out_cubic(reveal)).ceil() as usize;
+                for step in 1..=drawn {
+                    builder.line_to(bezier(
+                        start,
+                        control_a,
+                        control_b,
+                        end,
+                        step as f32 / steps as f32,
+                    ));
+                }
+                if drawn > 0
+                    && let Ok(path) = builder.build()
+                {
+                    window.paint_path(path, color.opacity(0.35 + 0.65 * reveal));
+                }
+                if reveal >= 1. {
+                    for (at, radius) in [
+                        (bezier(start, control_a, control_b, end, *progress), 3.),
+                        (end, 4.5),
+                    ] {
+                        let radius = px(radius);
                         let dot =
                             Bounds::new(at - point(radius, radius), size(radius * 2., radius * 2.));
-                        let color: Hsla = if *highlighted {
-                            highlight
-                        } else {
-                            color.opacity(0.9)
-                        };
                         window.paint_quad(quad(
                             dot,
                             radius,
@@ -593,6 +643,29 @@ impl MapModal {
                         ));
                     }
                 }
+            }
+        };
+        let flow_color = if focus.is_some() {
+            colors.border.opacity(0.35)
+        } else {
+            colors.text_muted.opacity(0.7)
+        };
+        let highlight = status_colors.info;
+        let paint_flows = paint;
+        let flows_layer = canvas(
+            move |_, _, _| (),
+            move |bounds: Bounds<Pixels>, _, window, _| {
+                paint_flows(&flows, flow_color, 1.8, bounds.origin, window)
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        let focus_layer = canvas(
+            move |_, _, _| (),
+            move |bounds: Bounds<Pixels>, _, window, _| {
+                paint(&focused, highlight, 2.5, bounds.origin, window)
             },
         )
         .absolute()
@@ -600,131 +673,181 @@ impl MapModal {
         .left_0()
         .size_full();
 
-        let titles = layers.iter().enumerate().map(|(column, layer)| {
-            div()
-                .absolute()
-                .left(px(PADDING + column as f32 * (CARD_WIDTH + COLUMN_GAP)))
-                .top(px(PADDING))
-                .w(px(CARD_WIDTH))
-                .child(
-                    Label::new(layer.title().to_uppercase())
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
-                )
-        });
-
         let pulse = 0.55 + 0.45 * (elapsed * 3.).sin().abs();
         let breathe = 0.6 + 0.4 * (0.5 + 0.5 * (elapsed * 1.6).sin());
-        let mut rows_seen = vec![0usize; layers.len()];
-        let cards = map.nodes.iter().enumerate().map(|(index, node)| {
-            let column = column_of(index);
-            let row = rows_seen[column];
-            rows_seen[column] += 1;
-            let delay = column as f32 * 0.08 + row as f32 * 0.035;
-            let local = ((elapsed - delay) / ENTER).clamp(0., 1.);
-            let position = motion::spring(local);
-            let appear = motion::ease_out_cubic(local / 0.4);
-            let selected = self.selected.contains(&index);
-            let hovered = self.hovered == Some(index);
-            let dimmed = !self.filter.shows(node.status) || (focus.is_some() && !connected(index));
-            let border = match node.status {
-                _ if selected => status_colors.info,
-                Status::Ok => colors.border,
-                Status::Warning => status_colors.warning,
-                Status::Error => status_colors.error.opacity(pulse),
-                Status::Ghost => status_colors.info.opacity(breathe),
-                Status::Remove => colors.border_variant,
-            };
-            let first_reason = node.reasons.first().cloned();
-            div()
-                .id(("map-card", index))
-                .absolute()
-                .left(positions[index].x)
-                .top(positions[index].y + px(16. * (1. - position)))
-                .w(px(CARD_WIDTH))
-                .h(px(CARD_HEIGHT))
-                .p_2()
-                .rounded_md()
-                .border_2()
-                .when(
-                    matches!(node.status, Status::Ghost | Status::Remove),
-                    |card| card.border_dashed(),
-                )
-                .border_color(border)
-                .bg(if selected {
-                    colors.element_selected
-                } else if hovered {
-                    colors.element_hover
-                } else if node.status == Status::Ghost {
-                    colors.panel_background
-                } else {
-                    colors.elevated_surface_background
-                })
-                .opacity(
-                    appear
-                        * if dimmed {
-                            0.3
-                        } else if node.status == Status::Remove {
-                            0.75
-                        } else {
-                            1.
-                        },
-                )
-                .cursor_pointer()
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    this.hovered = if *hovered {
-                        Some(index)
-                    } else {
-                        this.hovered.filter(|&h| h != index)
-                    };
-                    cx.notify();
-                }))
-                .on_click(
-                    cx.listener(move |this, event: &ClickEvent, _, cx| {
-                        this.select(index, event, cx)
-                    }),
-                )
-                .child(
-                    v_flex()
-                        .gap_0p5()
+        // Outer zones first so the inner ones and the cards paint over them.
+        let mut order: Vec<usize> = (0..map.nodes.len()).collect();
+        order.sort_by_key(|&index| (!map.nodes[index].zone, depth_of(index)));
+        let items =
+            order.into_iter().map(|index| {
+                let node = &map.nodes[index];
+                let rect = rects[index];
+                let depth = depth_of(index);
+                let delay = (depth as f32 * 0.09 + index as f32 * 0.012).min(0.7);
+                let local = ((elapsed - delay) / ENTER).clamp(0., 1.);
+                let appear = motion::ease_out_cubic(local / 0.4);
+                let selected = self.selected.contains(&index);
+                let hovered = self.hovered == Some(index);
+                let dimmed = focus.is_some() && !connected(index);
+                if node.zone {
+                    let network = node.target != Target::None;
+                    let header = h_flex()
+                        .id(("map-zone", index))
+                        .h(px(METRICS.header))
+                        .px_2()
+                        .gap_1p5()
+                        .rounded_t_md()
+                        .cursor_pointer()
+                        .when(hovered, |header| header.bg(colors.element_hover))
+                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            this.hovered = if *hovered {
+                                Some(index)
+                            } else {
+                                this.hovered.filter(|&h| h != index)
+                            };
+                            cx.notify();
+                        }))
+                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                            this.select(index, event, cx)
+                        }))
                         .child(
-                            h_flex()
-                                .gap_1()
-                                .child(
-                                    Icon::new(node_icon(node))
-                                        .size(IconSize::Small)
-                                        .color(status_color(node.status)),
-                                )
-                                .child(
-                                    Label::new(node.title.clone())
-                                        .size(LabelSize::Small)
-                                        .when(node.status == Status::Remove, |label| {
-                                            label.strikethrough()
-                                        })
-                                        .color(if node.status == Status::Ghost {
-                                            Color::Accent
-                                        } else {
-                                            Color::Default
-                                        })
-                                        .truncate(),
-                                ),
+                            Icon::new(zone_icon(node))
+                                .size(IconSize::Small)
+                                .color(if network { Color::Accent } else { Color::Muted }),
                         )
-                        .child(
-                            Label::new(node.detail.clone())
-                                .size(LabelSize::XSmall)
-                                .color(Color::Muted)
-                                .truncate(),
-                        )
-                        .when_some(first_reason, |card, reason| {
-                            card.child(
-                                Label::new(reason)
+                        .child(Label::new(node.title.clone()).size(LabelSize::Small))
+                        .when(!node.detail.is_empty(), |header| {
+                            header.child(
+                                Label::new(node.detail.clone())
                                     .size(LabelSize::XSmall)
-                                    .color(status_color(node.status))
+                                    .color(Color::Muted)
                                     .truncate(),
                             )
-                        }),
-                )
-        });
+                        });
+                    return div()
+                        .absolute()
+                        .left(px(rect.x))
+                        .top(px(rect.y))
+                        .w(px(rect.w))
+                        .h(px(rect.h))
+                        .rounded_lg()
+                        .border_1()
+                        .when(network, |zone| zone.border_dashed())
+                        .border_color(if selected {
+                            status_colors.info
+                        } else if network {
+                            status_colors.info.opacity(0.55)
+                        } else {
+                            colors.border
+                        })
+                        .bg(if depth % 2 == 0 {
+                            colors.panel_background
+                        } else {
+                            colors.surface_background
+                        })
+                        .opacity(appear * if dimmed { 0.55 } else { 1. })
+                        .child(header)
+                        .into_any_element();
+                }
+                let position = motion::spring(local);
+                let border = match node.status {
+                    _ if selected => status_colors.info,
+                    Status::Ok => colors.border,
+                    Status::Warning => status_colors.warning,
+                    Status::Error => status_colors.error.opacity(pulse),
+                    Status::Ghost => status_colors.info.opacity(breathe),
+                    Status::Remove => colors.border_variant,
+                };
+                let first_reason = node.reasons.first().cloned();
+                div()
+                    .id(("map-card", index))
+                    .absolute()
+                    .left(px(rect.x))
+                    .top(px(rect.y + 14. * (1. - position)))
+                    .w(px(rect.w))
+                    .h(px(rect.h))
+                    .p_2()
+                    .rounded_md()
+                    .border_2()
+                    .when(
+                        matches!(node.status, Status::Ghost | Status::Remove),
+                        |card| card.border_dashed(),
+                    )
+                    .border_color(border)
+                    .bg(if selected {
+                        colors.element_selected
+                    } else if hovered {
+                        colors.element_hover
+                    } else if node.status == Status::Ghost {
+                        colors.panel_background
+                    } else {
+                        colors.elevated_surface_background
+                    })
+                    .opacity(
+                        appear
+                            * if dimmed {
+                                0.3
+                            } else if node.status == Status::Remove {
+                                0.75
+                            } else {
+                                1.
+                            },
+                    )
+                    .cursor_pointer()
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        this.hovered = if *hovered {
+                            Some(index)
+                        } else {
+                            this.hovered.filter(|&h| h != index)
+                        };
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        this.select(index, event, cx)
+                    }))
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        Icon::new(node_icon(node))
+                                            .size(IconSize::Small)
+                                            .color(status_color(node.status)),
+                                    )
+                                    .child(
+                                        Label::new(node.title.clone())
+                                            .size(LabelSize::Small)
+                                            .when(node.status == Status::Remove, |label| {
+                                                label.strikethrough()
+                                            })
+                                            .color(if node.status == Status::Ghost {
+                                                Color::Accent
+                                            } else {
+                                                Color::Default
+                                            })
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(
+                                Label::new(node.detail.clone())
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted)
+                                    .truncate(),
+                            )
+                            .when_some(first_reason, |card, reason| {
+                                card.child(
+                                    Label::new(reason)
+                                        .size(LabelSize::XSmall)
+                                        .color(status_color(node.status))
+                                        .truncate(),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            });
+        let items: Vec<AnyElement> = items.collect();
 
         div()
             .id("map-diagram")
@@ -768,11 +891,11 @@ impl MapModal {
             .child(
                 div()
                     .relative()
-                    .w(width)
-                    .h(height)
-                    .child(edges_layer)
-                    .children(titles)
-                    .children(cards),
+                    .w(px(width))
+                    .h(px(height))
+                    .child(flows_layer)
+                    .children(items)
+                    .child(focus_layer),
             )
             .into_any_element()
     }
@@ -1058,7 +1181,8 @@ impl MapModal {
         };
         match self.selected.as_slice() {
             [] => {
-                let (fine, fix, add, remove) = map.counts();
+                let (fine, fix, add, remove) =
+                    self.full.as_ref().map(Map::counts).unwrap_or_default();
                 side.child(Label::new("Overview").size(LabelSize::Small))
                     .child(Label::new(format!("{fine} in place")).color(Color::Success))
                     .child(Label::new(format!("{fix} to fix")).color(if fix > 0 { Color::Warning } else { Color::Muted }))
@@ -1164,17 +1288,48 @@ impl MapModal {
 impl Render for MapModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size();
-        let counts = self.map.as_ref().map(Map::counts);
-        let filter_button =
-            |id: &'static str, label: &'static str, filter: Filter, cx: &mut Context<Self>| {
-                Button::new(id, label)
-                    .label_size(LabelSize::Small)
-                    .toggle_state(self.filter == filter)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.filter = filter;
-                        cx.notify();
-                    }))
-            };
+        let counts = self.full.as_ref().map(Map::counts);
+        let (fix, suggest) = counts.map_or((0, 0), |(_, fix, add, remove)| (fix, add + remove));
+        let problems_button = Button::new(
+            "map-problems",
+            if fix > 0 {
+                format!("Problems · {fix}")
+            } else {
+                "Problems".to_string()
+            },
+        )
+        .label_size(LabelSize::Small)
+        .toggle_state(self.problems)
+        .color(if fix > 0 {
+            Color::Warning
+        } else {
+            Color::Muted
+        })
+        .tooltip(Tooltip::text("Color what is wrong on the diagram"))
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.problems = !this.problems;
+            this.apply_view(cx);
+        }));
+        let suggestions_button = Button::new(
+            "map-suggestions",
+            if suggest > 0 {
+                format!("Suggestions · {suggest}")
+            } else {
+                "Suggestions".to_string()
+            },
+        )
+        .label_size(LabelSize::Small)
+        .toggle_state(self.suggestions)
+        .color(if suggest > 0 {
+            Color::Accent
+        } else {
+            Color::Muted
+        })
+        .tooltip(Tooltip::text("Show what is worth adding or removing"))
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.suggestions = !this.suggestions;
+            this.apply_view(cx);
+        }));
         let body = match &self.map {
             Some(map) => self.render_map(map, window, cx),
             None => div().flex_1().into_any_element(),
@@ -1201,24 +1356,9 @@ impl Render for MapModal {
                             .gap_2()
                             .min_w_0()
                             .child(Headline::new("Map").size(HeadlineSize::Small))
-                            .when_some(counts, |row, (fine, fix, add, remove)| {
+                            .when_some(counts, |row, (fine, ..)| {
                                 row.child(
                                     Label::new(format!("{fine} in place"))
-                                        .size(LabelSize::Small)
-                                        .color(Color::Success),
-                                )
-                                .child(
-                                    Label::new(format!("{fix} to fix"))
-                                        .size(LabelSize::Small)
-                                        .color(Color::Warning),
-                                )
-                                .child(
-                                    Label::new(format!("{add} to add"))
-                                        .size(LabelSize::Small)
-                                        .color(Color::Accent),
-                                )
-                                .child(
-                                    Label::new(format!("{remove} to remove"))
                                         .size(LabelSize::Small)
                                         .color(Color::Muted),
                                 )
@@ -1237,19 +1377,8 @@ impl Render for MapModal {
                     .child(
                         h_flex()
                             .gap_1()
-                            .child(filter_button("map-filter-all", "All", Filter::All, cx))
-                            .child(filter_button(
-                                "map-filter-problems",
-                                "Problems",
-                                Filter::Problems,
-                                cx,
-                            ))
-                            .child(filter_button(
-                                "map-filter-suggestions",
-                                "Suggestions",
-                                Filter::Suggestions,
-                                cx,
-                            ))
+                            .child(problems_button)
+                            .child(suggestions_button)
                             .child(
                                 IconButton::new("map-refresh", IconName::RotateCw)
                                     .icon_size(IconSize::Small)

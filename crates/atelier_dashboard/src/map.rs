@@ -21,14 +21,6 @@ pub enum Layer {
 }
 
 impl Layer {
-    pub const ALL: [Layer; 5] = [
-        Layer::Ci,
-        Layer::Build,
-        Layer::Config,
-        Layer::Infra,
-        Layer::Runtime,
-    ];
-
     pub fn title(self) -> &'static str {
         match self {
             Layer::Ci => "Code & CI",
@@ -96,6 +88,10 @@ pub struct Node {
     pub target: Target,
     /// What to ask the agent, for cards it can act on.
     pub prompt: Option<String>,
+    /// The zone that holds it on the diagram: a pipeline, a network, a cluster...
+    pub parent: Option<usize>,
+    /// Drawn as a zone that holds other cards, not as a card.
+    pub zone: bool,
 }
 
 impl Node {
@@ -113,6 +109,8 @@ impl Node {
             reasons: Vec::new(),
             target,
             prompt: None,
+            parent: None,
+            zone: false,
         }
     }
 
@@ -175,6 +173,7 @@ impl Map {
     pub fn counts(&self) -> (usize, usize, usize, usize) {
         self.nodes
             .iter()
+            .filter(|node| !(node.zone && node.target == Target::None))
             .fold((0, 0, 0, 0), |(ok, fix, add, remove), node| {
                 match node.status {
                     Status::Ok => (ok + 1, fix, add, remove),
@@ -190,10 +189,228 @@ impl Map {
         self.nodes.len() - 1
     }
 
+    /// Pushes `node` inside the zone `parent`.
+    fn push_in(&mut self, parent: usize, mut node: Node) -> usize {
+        node.parent = Some(parent);
+        self.push(node)
+    }
+
+    fn zone(&mut self, layer: Layer, title: &str, detail: &str, parent: Option<usize>) -> usize {
+        let mut node = Node::new(layer, title, detail, Target::None);
+        node.zone = true;
+        node.parent = parent;
+        self.push(node)
+    }
+
+    /// The zone at the top of the nesting that holds `index`, or `index` itself.
+    pub fn root_of(&self, mut index: usize) -> usize {
+        let mut guard = 0;
+        while let Some(parent) = self.nodes[index].parent
+            && guard < self.nodes.len()
+        {
+            index = parent;
+            guard += 1;
+        }
+        index
+    }
+
+    /// What the diagram shows: only what is in place unless `suggestions` adds what to add
+    /// and remove, and problems colored only when `problems` asks for them.
+    pub fn view(&self, problems: bool, suggestions: bool) -> Map {
+        let len = self.nodes.len();
+        let mut keep: Vec<bool> = self
+            .nodes
+            .iter()
+            .map(|node| suggestions || !matches!(node.status, Status::Ghost | Status::Remove))
+            .collect();
+        // Plain zones with nothing left inside go too.
+        loop {
+            let mut changed = false;
+            for index in 0..len {
+                let node = &self.nodes[index];
+                if keep[index]
+                    && node.zone
+                    && node.target == Target::None
+                    && !(0..len).any(|child| keep[child] && self.nodes[child].parent == Some(index))
+                {
+                    keep[index] = false;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut new_index = vec![None; len];
+        let mut map = Map::default();
+        for index in 0..len {
+            if keep[index] {
+                new_index[index] = Some(map.nodes.len());
+                let mut node = self.nodes[index].clone();
+                if !problems && matches!(node.status, Status::Warning | Status::Error) {
+                    node.status = Status::Ok;
+                    node.reasons.clear();
+                }
+                map.nodes.push(node);
+            }
+        }
+        for node in &mut map.nodes {
+            node.parent = node.parent.and_then(|parent| new_index[parent]);
+        }
+        map.edges = self
+            .edges
+            .iter()
+            .filter_map(|&(from, to)| Some((new_index[from]?, new_index[to]?)))
+            .collect();
+        map
+    }
+
+    /// Where every card and zone goes: `(x, y, width, height)`, and the whole size.
+    pub fn layout(&self, metrics: Metrics) -> (Vec<Rect>, f32, f32) {
+        let len = self.nodes.len();
+        let children: Vec<Vec<usize>> = (0..len)
+            .map(|parent| {
+                let mut kids: Vec<usize> = (0..len)
+                    .filter(|&child| self.nodes[child].parent == Some(parent))
+                    .collect();
+                // Cards first, then the zones they sit next to.
+                kids.sort_by_key(|&child| self.nodes[child].zone);
+                kids
+            })
+            .collect();
+        let mut rects = vec![Rect::default(); len];
+        let roots: Vec<usize> = (0..len)
+            .filter(|&index| self.nodes[index].parent.is_none())
+            .collect();
+        for &root in &roots {
+            measure(root, &self.nodes, &children, metrics, &mut rects);
+        }
+        let flow = |index: &usize| {
+            matches!(
+                self.nodes[*index].layer,
+                Layer::Ci | Layer::Build | Layer::Config
+            )
+        };
+        let rows: [Vec<usize>; 2] = [
+            roots.iter().copied().filter(flow).collect(),
+            roots.iter().copied().filter(|index| !flow(index)).collect(),
+        ];
+        let mut y = metrics.padding + metrics.arc_room;
+        let mut width: f32 = 0.;
+        for row in rows.iter().filter(|row| !row.is_empty()) {
+            let mut x = metrics.padding;
+            let mut tallest: f32 = 0.;
+            for &root in row {
+                place(root, x, y, &children, &mut rects);
+                x += rects[root].w + metrics.zone_gap;
+                tallest = tallest.max(rects[root].h);
+            }
+            width = width.max(x - metrics.zone_gap + metrics.padding);
+            y += tallest + metrics.row_gap;
+        }
+        let height = y - metrics.row_gap + metrics.padding;
+        (rects, width, height)
+    }
+
     fn link(&mut self, from: usize, to: usize) {
         if from != to && !self.edges.contains(&(from, to)) {
             self.edges.push((from, to));
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Metrics {
+    pub card_w: f32,
+    pub card_h: f32,
+    /// Space between cards, and between a zone's border and what it holds.
+    pub gap: f32,
+    pub header: f32,
+    /// Space between two zones side by side.
+    pub zone_gap: f32,
+    /// Space between the delivery row and the places things run, for the arrows.
+    pub row_gap: f32,
+    pub padding: f32,
+    /// Room above the first row for arrows between zones of that row.
+    pub arc_room: f32,
+    /// How many cards wide a zone grows before it wraps.
+    pub columns: usize,
+}
+
+/// Sizes `index` and its zones; children are packed in rows that wrap.
+fn measure(
+    index: usize,
+    nodes: &[Node],
+    children: &[Vec<usize>],
+    metrics: Metrics,
+    rects: &mut [Rect],
+) {
+    if !nodes[index].zone {
+        rects[index] = Rect {
+            w: metrics.card_w,
+            h: metrics.card_h,
+            ..Rect::default()
+        };
+        return;
+    }
+    for &child in &children[index] {
+        measure(child, nodes, children, metrics, rects);
+    }
+    let cards_wide =
+        metrics.columns as f32 * metrics.card_w + (metrics.columns as f32 - 1.) * metrics.gap;
+    let limit = children[index]
+        .iter()
+        .map(|&child| rects[child].w)
+        .fold(cards_wide, f32::max);
+    let (mut x, mut y, mut row_h, mut widest) = (0f32, 0f32, 0f32, 0f32);
+    let mut previous_zone = None;
+    for &child in &children[index] {
+        let size = rects[child];
+        // Zones start on their own row under the cards.
+        let new_kind = previous_zone.is_some_and(|zone| zone != nodes[child].zone);
+        if x > 0. && (x + size.w > limit + 0.5 || new_kind) {
+            y += row_h + metrics.gap;
+            x = 0.;
+            row_h = 0.;
+        }
+        rects[child].x = x;
+        rects[child].y = y;
+        x += size.w + metrics.gap;
+        row_h = row_h.max(size.h);
+        widest = widest.max(x - metrics.gap);
+        previous_zone = Some(nodes[child].zone);
+    }
+    let content_h = if children[index].is_empty() {
+        0.
+    } else {
+        y + row_h
+    };
+    rects[index] = Rect {
+        w: (widest + metrics.gap * 2.).max(metrics.card_w + metrics.gap * 2.),
+        h: metrics.header + content_h + metrics.gap,
+        ..Rect::default()
+    };
+    // Children hold offsets inside the zone until `place` makes them absolute.
+    for &child in &children[index] {
+        rects[child].x += metrics.gap;
+        rects[child].y += metrics.header;
+    }
+}
+
+fn place(index: usize, x: f32, y: f32, children: &[Vec<usize>], rects: &mut [Rect]) {
+    rects[index].x = x;
+    rects[index].y = y;
+    for &child in &children[index] {
+        let (cx, cy) = (x + rects[child].x, y + rects[child].y);
+        place(child, cx, cy, children, rects);
     }
 }
 
@@ -218,6 +435,7 @@ pub fn build(input: Input) -> Map {
     // Code & CI: one card per job, ghosts for what the DevSecOps audit misses.
     let mut build_jobs = Vec::new();
     let mut deploy_jobs = Vec::new();
+    let ci = map.zone(Layer::Ci, "Pipeline", "runs on every push", None);
     match &input.pipeline {
         Some((pipeline, checks)) => {
             for job in &pipeline.jobs {
@@ -236,7 +454,7 @@ pub fn build(input: Input) -> Map {
                         false,
                     );
                 }
-                let index = map.push(node);
+                let index = map.push_in(ci, node);
                 match job.role {
                     Role::Build | Role::SupplyChain => build_jobs.push(index),
                     Role::Deploy => deploy_jobs.push(index),
@@ -244,23 +462,30 @@ pub fn build(input: Input) -> Map {
                 }
             }
             for check in checks.iter().filter(|check| !check.passed) {
-                map.push(Node::ghost(
-                    Layer::Ci,
-                    check.label,
-                    "The DevSecOps audit of the pipeline expects it.",
-                ));
+                map.push_in(
+                    ci,
+                    Node::ghost(
+                        Layer::Ci,
+                        check.label,
+                        "The DevSecOps audit of the pipeline expects it.",
+                    ),
+                );
             }
         }
         None => {
-            map.push(Node::ghost(
-                Layer::Ci,
-                "CI pipeline",
-                "Nothing tests or builds the project on each push.",
-            ));
+            map.push_in(
+                ci,
+                Node::ghost(
+                    Layer::Ci,
+                    "CI pipeline",
+                    "Nothing tests or builds the project on each push.",
+                ),
+            );
         }
     }
 
     // Build: the project's own image.
+    let build = map.zone(Layer::Build, "Image", "what the pipeline ships", None);
     let project_image = input.dockerfile.as_ref().map(|dockerfile| {
         let mut node = Node::new(
             Layer::Build,
@@ -295,14 +520,17 @@ pub fn build(input: Input) -> Map {
              keep the image small. Explain each change."
                 .to_string(),
         );
-        map.push(node)
+        map.push_in(build, node)
     });
     if input.dockerfile.is_some() && !input.dockerignore {
-        map.push(Node::ghost(
-            Layer::Build,
-            ".dockerignore",
-            "Without it, the whole folder (.git, secrets, caches) goes into the build context.",
-        ));
+        map.push_in(
+            build,
+            Node::ghost(
+                Layer::Build,
+                ".dockerignore",
+                "Without it, the whole folder (.git, secrets, caches) goes into the build context.",
+            ),
+        );
     }
     if input.dangling_images > 0 {
         let mut node = Node::new(
@@ -312,7 +540,7 @@ pub fn build(input: Input) -> Map {
             Target::DanglingImages,
         );
         node.mark_removable("They take disk space and nothing uses them.", None);
-        map.push(node);
+        map.push_in(build, node);
     }
     if let Some(image) = project_image {
         for job in &build_jobs {
@@ -325,22 +553,81 @@ pub fn build(input: Input) -> Map {
     let mut machine_of_host: Vec<(String, usize)> = Vec::new();
     let mut machines_without_host = Vec::new();
     if let Some((resources, facts)) = &input.terraform {
-        if !facts.remote_backend {
-            map.push(Node::ghost(
+        let zone = map.zone(Layer::Infra, "Terraform", "what the state manages", None);
+        // Networks become zones, subnets inside their network, the rest inside what it points at.
+        let mut networks: Vec<(usize, u8, Option<String>, Vec<String>)> = Vec::new();
+        let mut ranked: Vec<(&StateResource, u8)> = resources
+            .iter()
+            .filter_map(|resource| {
+                terraform::network_rank(&resource.kind, &resource.name).map(|rank| (resource, rank))
+            })
+            .collect();
+        ranked.sort_by_key(|(_, rank)| *rank);
+        for (resource, rank) in ranked {
+            let mut node = Node::new(
                 Layer::Infra,
-                "Remote state with locking",
-                "The state lives on one machine: two applies can corrupt it, and losing it \
+                resource
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| resource.name.clone()),
+                if rank == 0 { "network" } else { "subnet" }.to_string() + " · " + &resource.kind,
+                Target::Resource {
+                    address: resource.address.clone(),
+                },
+            );
+            node.zone = true;
+            let parent = networks
+                .iter()
+                .find(|(_, _, id, _)| id.as_ref().is_some_and(|id| resource.refs.contains(id)))
+                .map(|(index, ..)| *index)
+                .or_else(|| {
+                    // A subnet with no visible link goes in the only network there is.
+                    let lower: Vec<usize> = networks
+                        .iter()
+                        .filter(|(_, network_rank, ..)| *network_rank < rank)
+                        .map(|(index, ..)| *index)
+                        .collect();
+                    (lower.len() == 1).then(|| lower[0])
+                })
+                .unwrap_or(zone);
+            node.parent = Some(parent);
+            let index = map.push(node);
+            networks.push((index, rank, resource.id.clone(), resource.refs.clone()));
+        }
+        let home_of = |resource: &StateResource| {
+            networks
+                .iter()
+                .rev()
+                .find(|(_, _, id, _)| id.as_ref().is_some_and(|id| resource.refs.contains(id)))
+                .map(|(index, ..)| *index)
+                .unwrap_or(zone)
+        };
+        if !facts.remote_backend {
+            map.push_in(
+                zone,
+                Node::ghost(
+                    Layer::Infra,
+                    "Remote state with locking",
+                    "The state lives on one machine: two applies can corrupt it, and losing it \
                  loses track of the infrastructure.",
-            ));
+                ),
+            );
         }
         if !facts.pinned_version {
-            map.push(Node::ghost(
-                Layer::Infra,
-                "Pinned Terraform version",
-                "Without required_version, another Terraform version can rewrite the state.",
-            ));
+            map.push_in(
+                zone,
+                Node::ghost(
+                    Layer::Infra,
+                    "Pinned Terraform version",
+                    "Without required_version, another Terraform version can rewrite the state.",
+                ),
+            );
         }
         for resource in resources {
+            if terraform::network_rank(&resource.kind, &resource.name).is_some() {
+                continue;
+            }
+            let home = home_of(resource);
             let short = format!("{}.{}", resource.kind, resource.name);
             if terraform::is_machine(&resource.kind) {
                 let host = inventory.and_then(|inventory| {
@@ -376,7 +663,7 @@ pub fn build(input: Input) -> Map {
                         playbooks: Vec::new(),
                     },
                 );
-                let index = map.push(node);
+                let index = map.push_in(home, node);
                 match host {
                     Some(host) => machine_of_host.push((host.clone(), index)),
                     None => machines_without_host.push(index),
@@ -404,17 +691,34 @@ pub fn build(input: Input) -> Map {
                         resource.address
                     ));
                 }
-                map.push(node);
+                map.push_in(home, node);
             }
         }
     }
 
     if let Some((inventory, playbooks)) = &input.ansible {
-        // Hosts that no Terraform machine stands for get their own card.
+        // Hosts that no Terraform machine stands for get their own card, in their group.
+        let servers = map.zone(Layer::Infra, "Servers", "Ansible inventory", None);
+        let mut group_zones: Vec<(String, usize)> = Vec::new();
+        let ansible_zone = map.zone(Layer::Config, "Ansible", "configures the servers", None);
         for host in inventory.hostvars.keys() {
             if machine_of_host.iter().any(|(known, _)| known == host) {
                 continue;
             }
+            let group = inventory
+                .groups
+                .iter()
+                .find(|(name, hosts)| name != "all" && name != "ungrouped" && hosts.contains(host))
+                .map(|(name, _)| name.clone())
+                .unwrap_or_else(|| "ungrouped".to_string());
+            let group_zone = match group_zones.iter().find(|(name, _)| *name == group) {
+                Some((_, zone)) => *zone,
+                None => {
+                    let zone = map.zone(Layer::Infra, &group, "group", Some(servers));
+                    group_zones.push((group, zone));
+                    zone
+                }
+            };
             let node = Node::new(
                 Layer::Infra,
                 host.clone(),
@@ -426,7 +730,7 @@ pub fn build(input: Input) -> Map {
                     playbooks: Vec::new(),
                 },
             );
-            let index = map.push(node);
+            let index = map.push_in(group_zone, node);
             machine_of_host.push((host.clone(), index));
         }
         let mut configured = Vec::new();
@@ -451,7 +755,7 @@ pub fn build(input: Input) -> Map {
                     )),
                 );
             }
-            let index = map.push(node);
+            let index = map.push_in(ansible_zone, node);
             for host in &targeted {
                 if let Some((_, machine)) = machine_of_host.iter().find(|(known, _)| known == host)
                 {
@@ -477,11 +781,15 @@ pub fn build(input: Input) -> Map {
             map.nodes[*machine].flag("Not in the Ansible inventory: nothing configures it", false);
         }
     } else if !machines_without_host.is_empty() {
-        map.push(Node::ghost(
-            Layer::Config,
-            "Configuration management",
-            "Terraform creates machines but nothing configures them in a repeatable way.",
-        ));
+        let config = map.zone(Layer::Config, "Configuration", "", None);
+        map.push_in(
+            config,
+            Node::ghost(
+                Layer::Config,
+                "Configuration management",
+                "Terraform creates machines but nothing configures them in a repeatable way.",
+            ),
+        );
     }
 
     // Runtime: containers, workloads, releases.
@@ -495,6 +803,11 @@ pub fn build(input: Input) -> Map {
         own || chart
     };
     let mut runtime_images = Vec::new();
+    let computer = (!input.containers.is_empty())
+        .then(|| map.zone(Layer::Runtime, "This computer", "containers", None));
+    let cluster = (!input.workloads.is_empty() || !input.releases.is_empty())
+        .then(|| map.zone(Layer::Runtime, "Kubernetes", "current context", None));
+    let mut namespaces: Vec<(String, usize)> = Vec::new();
     for (name, state, status, image) in &input.containers {
         let mut node = Node::new(
             Layer::Runtime,
@@ -509,7 +822,10 @@ pub fn build(input: Input) -> Map {
         } else if state == "restarting" {
             node.flag("Restarts in a loop", true);
         }
-        let index = map.push(node);
+        let index = match computer {
+            Some(zone) => map.push_in(zone, node),
+            None => map.push(node),
+        };
         runtime_images.push(image.clone());
         if let Some(image_node) = project_image
             && image_matches(image)
@@ -518,6 +834,22 @@ pub fn build(input: Input) -> Map {
         }
     }
     for workload in &input.workloads {
+        let namespace = match namespaces
+            .iter()
+            .find(|(name, _)| name.as_str() == workload.namespace.as_ref() as &str)
+        {
+            Some((_, zone)) => *zone,
+            None => {
+                let zone = map.zone(
+                    Layer::Runtime,
+                    workload.namespace.as_ref(),
+                    "namespace",
+                    cluster,
+                );
+                namespaces.push((workload.namespace.to_string(), zone));
+                zone
+            }
+        };
         let mut node = Node::new(
             Layer::Runtime,
             workload.name.to_string(),
@@ -541,7 +873,7 @@ pub fn build(input: Input) -> Map {
                 false,
             );
         }
-        let index = map.push(node);
+        let index = map.push_in(namespace, node);
         if let Some(image) = &workload.image {
             runtime_images.push(image.clone());
             if let Some(image_node) = project_image
@@ -556,6 +888,8 @@ pub fn build(input: Input) -> Map {
             }
         }
     }
+    let helm = (!input.releases.is_empty())
+        .then(|| map.zone(Layer::Runtime, "Helm releases", "", cluster));
     for (name, status, chart) in &input.releases {
         let mut node = Node::new(
             Layer::Runtime,
@@ -568,7 +902,10 @@ pub fn build(input: Input) -> Map {
             "failed" => node.flag("The last upgrade failed", true),
             other => node.flag(format!("Stuck in {other}"), false),
         }
-        let index = map.push(node);
+        let index = match helm {
+            Some(zone) => map.push_in(zone, node),
+            None => map.push(node),
+        };
         runtime_images.push(chart.clone());
         if source.contains("helm") {
             for job in &deploy_jobs {
@@ -596,11 +933,17 @@ pub fn build(input: Input) -> Map {
                 .any(|tool| text.to_lowercase().contains(tool))
         });
     if runs_something && !monitored {
-        map.push(Node::ghost(
-            Layer::Runtime,
-            "Monitoring",
-            "Things run, but no metrics or dashboards show whether they are healthy.",
-        ));
+        let zone = cluster
+            .or(computer)
+            .unwrap_or_else(|| map.zone(Layer::Runtime, "Runtime", "", None));
+        map.push_in(
+            zone,
+            Node::ghost(
+                Layer::Runtime,
+                "Monitoring",
+                "Things run, but no metrics or dashboards show whether they are healthy.",
+            ),
+        );
     }
     map
 }
@@ -801,15 +1144,114 @@ mod tests {
         assert_eq!(removable, ["2 dangling images", "old.yml", "old-db"]);
         let (fine, fix, add, remove) = map.counts();
         assert_eq!((add, remove), (5, 3));
-        assert_eq!(fine + fix + add + remove, map.nodes.len());
+        let plain_zones = map
+            .nodes
+            .iter()
+            .filter(|node| node.zone && node.target == Target::None)
+            .count();
+        assert_eq!(fine + fix + add + remove + plain_zones, map.nodes.len());
     }
 
     #[test]
     fn an_empty_project_only_asks_for_a_pipeline() {
-        let map = build(Input::default());
-        assert_eq!(map.nodes.len(), 1);
-        assert_eq!(map.nodes[0].title, "CI pipeline");
-        assert_eq!(map.nodes[0].status, Status::Ghost);
+        let map = build(Input::default()).view(true, true);
+        let cards: Vec<&Node> = map.nodes.iter().filter(|node| !node.zone).collect();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].title, "CI pipeline");
+        assert_eq!(cards[0].status, Status::Ghost);
+    }
+
+    #[test]
+    fn networks_hold_what_runs_in_them() {
+        let mut vpc = resource("aws_vpc.main", None);
+        vpc.id = Some("vpc-1".into());
+        let mut subnet = resource("aws_subnet.public", None);
+        subnet.id = Some("subnet-1".into());
+        subnet.refs = vec!["vpc-1".into()];
+        let mut web = resource("aws_instance.web", Some("203.0.113.7"));
+        web.refs = vec!["subnet-1".into(), "ami-123".into()];
+        let map = build(Input {
+            terraform: Some((vec![web, subnet, vpc], ConfigFacts::default())),
+            ansible: Some((parse_inventory(INVENTORY).unwrap(), Vec::new())),
+            ..Input::default()
+        });
+        let (vpc, _) = find(&map, "main");
+        let (subnet, _) = find(&map, "public");
+        let (_, web) = find(&map, "web");
+        assert!(map.nodes[vpc].zone);
+        assert_eq!(map.nodes[subnet].parent, Some(vpc));
+        assert_eq!(web.parent, Some(subnet));
+        let (_, bastion) = find(&map, "bastion");
+        let group = bastion.parent.unwrap();
+        assert_eq!(map.nodes[group].title, "ungrouped");
+        assert_eq!(map.nodes[map.root_of(group)].title, "Servers");
+    }
+
+    #[test]
+    fn shows_only_what_is_in_place_until_asked() {
+        let full = build(input());
+        let plain = full.view(false, false);
+        assert!(plain.nodes.iter().all(|node| node.status == Status::Ok));
+        assert!(plain.nodes.len() < full.nodes.len());
+        let everything = full.view(true, true);
+        let cards = |map: &Map| map.nodes.iter().filter(|node| !node.zone).count();
+        assert_eq!(cards(&everything), cards(&full));
+        assert!(
+            everything
+                .nodes
+                .iter()
+                .any(|node| node.status == Status::Ghost)
+        );
+        for &(from, to) in &plain.edges {
+            assert!(from < plain.nodes.len() && to < plain.nodes.len());
+        }
+    }
+
+    #[test]
+    fn zones_hold_their_cards_without_overlap() {
+        let map = build(input()).view(true, true);
+        let metrics = Metrics {
+            card_w: 200.,
+            card_h: 70.,
+            gap: 10.,
+            header: 30.,
+            zone_gap: 20.,
+            row_gap: 100.,
+            padding: 20.,
+            arc_room: 50.,
+            columns: 2,
+        };
+        let (rects, width, height) = map.layout(metrics);
+        let inside = |inner: Rect, outer: Rect| {
+            inner.x >= outer.x
+                && inner.y >= outer.y
+                && inner.x + inner.w <= outer.x + outer.w + 0.01
+                && inner.y + inner.h <= outer.y + outer.h + 0.01
+        };
+        let overlap = |a: Rect, b: Rect| {
+            a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+        };
+        for (index, node) in map.nodes.iter().enumerate() {
+            assert!(rects[index].x + rects[index].w <= width + 0.01);
+            assert!(rects[index].y + rects[index].h <= height + 0.01);
+            if let Some(parent) = node.parent {
+                assert!(
+                    inside(rects[index], rects[parent]),
+                    "{} escapes",
+                    node.title
+                );
+            }
+            for other in index + 1..map.nodes.len() {
+                if map.nodes[other].parent == node.parent {
+                    assert!(
+                        !overlap(rects[index], rects[other]),
+                        "{} overlaps {}",
+                        node.title,
+                        map.nodes[other].title
+                    );
+                }
+            }
+        }
     }
 
     #[test]

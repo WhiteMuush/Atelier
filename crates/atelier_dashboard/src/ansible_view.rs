@@ -14,7 +14,7 @@ use crate::{
     actions::{menu_button, panel_entry},
     ansible::{self, HostRecap, Inventory, LintFinding},
     form::Field,
-    message, namespace_heading,
+    group_heading, message, namespace_heading,
     probes::{self, Ansible},
     row,
 };
@@ -78,19 +78,19 @@ impl DashboardPanel {
             rows.push(message(busy.clone()));
         }
         rows.extend(self.render_ansible_run(cx));
-        rows.extend(self.render_ansible_lint(cx));
         rows.extend(self.render_playbooks(ansible, inventory, cx));
         match &ansible.inventory {
             Err(error) => {
-                rows.push(namespace_heading("Inventory".into()));
+                rows.push(namespace_heading("Servers".into()));
                 rows.push(message(error.clone()));
             }
             Ok(inventory) if inventory.groups.is_empty() => {
-                rows.push(namespace_heading("Inventory".into()));
+                rows.push(namespace_heading("Servers".into()));
                 rows.push(message("No hosts in the inventory".into()));
             }
             Ok(inventory) => rows.extend(self.render_inventory(ansible, inventory, cx)),
         }
+        rows.extend(self.render_ansible_lint(cx));
         (header, rows)
     }
 
@@ -274,14 +274,16 @@ impl DashboardPanel {
         inventory: &Inventory,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let mut rows = Vec::new();
+        let mut rows = vec![namespace_heading(
+            format!("Servers ({})", inventory.hostvars.len()).into(),
+        )];
         for (group, hosts) in &inventory.groups {
             let count = if hosts.len() == 1 {
                 "1 host".to_string()
             } else {
                 format!("{} hosts", hosts.len())
             };
-            rows.push(namespace_heading(format!("{group}: {count}").into()));
+            rows.push(group_heading(format!("{group} · {count}").into()));
             for host in hosts {
                 let target = Target {
                     inventory_arg: ansible.inventory_arg.clone(),

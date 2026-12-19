@@ -10,7 +10,7 @@ use util::ResultExt as _;
 use crate::{
     DashboardPanel,
     actions::{menu_button, panel_entry, terminal_entry},
-    message, namespace_heading,
+    group_heading, message, namespace_heading,
     probes::{self, Terraform},
     production, row,
     terraform::{self, Change, Diagnostic, Plan},
@@ -295,11 +295,13 @@ impl DashboardPanel {
             }
             Ok(resources) => resources,
         };
-        let mut rows = Vec::new();
+        let mut rows = vec![namespace_heading(
+            format!("State ({})", resources.len()).into(),
+        )];
         for (module, kinds) in terraform::group_state(resources) {
             let count: usize = kinds.values().map(Vec::len).sum();
             let heading = module.unwrap_or_else(|| "root module".into());
-            rows.push(namespace_heading(format!("{heading} ({count})").into()));
+            rows.push(group_heading(format!("{heading} · {count}").into()));
             for (kind, resources) in kinds {
                 for resource in resources {
                     let address = resource.address;

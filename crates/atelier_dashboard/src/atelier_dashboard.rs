@@ -670,7 +670,7 @@ impl DashboardPanel {
         }) {
             if current_namespace != Some(&workload.namespace) {
                 current_namespace = Some(&workload.namespace);
-                rows.push(namespace_heading(workload.namespace.clone()));
+                rows.push(group_heading(workload.namespace.clone()));
             }
             rows.push(self.render_workload(&kubernetes.context, workload, cx));
         }
@@ -986,13 +986,38 @@ fn row(
         )
 }
 
-fn namespace_heading(namespace: SharedString) -> AnyElement {
-    h_flex()
-        .px_2()
-        .pt_1()
+/// The title of a section of a panel: a line above it and capitals, so the eye finds it.
+fn namespace_heading(title: SharedString) -> AnyElement {
+    v_flex()
+        .pt_3()
+        .child(ui::Divider::horizontal())
         .child(
-            Label::new(namespace)
-                .size(LabelSize::XSmall)
+            h_flex().px_2().pt_2().pb_1().child(
+                Label::new(title.to_uppercase())
+                    .size(LabelSize::XSmall)
+                    .weight(gpui::FontWeight::SEMIBOLD)
+                    .color(Color::Default)
+                    .truncate(),
+            ),
+        )
+        .into_any_element()
+}
+
+/// A group inside a section (a namespace, an inventory group, a module), set in from it.
+fn group_heading(title: SharedString) -> AnyElement {
+    h_flex()
+        .pl_3()
+        .pr_2()
+        .pt_1p5()
+        .gap_1()
+        .child(
+            Icon::new(IconName::ChevronDown)
+                .size(IconSize::XSmall)
+                .color(Color::Muted),
+        )
+        .child(
+            Label::new(title)
+                .size(LabelSize::Small)
                 .color(Color::Muted)
                 .truncate(),
         )

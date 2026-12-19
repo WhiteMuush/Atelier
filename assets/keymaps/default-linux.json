@@ -590,7 +590,7 @@
       "ctrl-k ctrl-9": "editor::FoldAtLevel_9",
       "ctrl-k ctrl-0": "editor::FoldAll",
       "ctrl-k ctrl-j": "editor::UnfoldAll",
-      "ctrl-space": "editor::ShowCompletions",
+      "ctrl-alt-space": "editor::ShowCompletions",
       "ctrl-shift-space": "editor::ShowWordCompletions",
       "ctrl-.": "editor::ToggleCodeActions",
       "ctrl-k r": "editor::RevealInFileManager",
@@ -635,7 +635,9 @@
   {
     "context": "Workspace",
     "bindings": {
+      "ctrl-space": "atelier_dashboard::ToggleLauncher",
       "ctrl-alt-o": "atelier_dashboard::ToggleLauncher",
+      "ctrl-alt-m": "atelier_dashboard::ShowMap",
       "alt-/": "which_key::ShowPendingBindings",
       // Move focus between the major regions of the window (editor, open
       // panels, status bar). Accessibility navigation; mirrors VS Code's

@@ -108,6 +108,18 @@ impl Launcher {
                 })
             })
             .collect();
+        items.insert(
+            0,
+            Item {
+                id: "map".into(),
+                icon: IconName::Blocks,
+                label: "Map".into(),
+                health: None,
+                count: None,
+                active: false,
+                action: Box::new(crate::ShowMap),
+            },
+        );
         if !DisableAiSettings::get_global(cx).disable_ai {
             items.push(Item {
                 id: "agents".into(),

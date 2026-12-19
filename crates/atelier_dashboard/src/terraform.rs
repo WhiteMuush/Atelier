@@ -23,6 +23,10 @@ pub struct StateResource {
     pub ip: Option<String>,
     /// Its `name` attribute or `Name` tag, to match an Ansible host.
     pub label: Option<String>,
+    /// Its provider id, so other resources can point at it.
+    pub id: Option<String>,
+    /// The ids it points at through `*_id` and `*_ids` attributes (subnet, network...).
+    pub refs: Vec<String>,
 }
 
 /// Parses `show -json` (the whole state): every resource with its IP and label.
@@ -46,10 +50,73 @@ fn collect_resources(module: &Value, resources: &mut Vec<StateResource>) {
         parsed.label = scalar(&values["name"])
             .or_else(|| scalar(&values["tags"]["Name"]))
             .or_else(|| scalar(&values["input"]["name"]));
+        parsed.id = scalar(&values["id"]);
+        collect_refs(values, true, &mut parsed.refs);
         resources.push(parsed);
     }
     for child in module["child_modules"].as_array().into_iter().flatten() {
         collect_resources(child, resources);
+    }
+}
+
+/// Every id under a `*_id` or `*_ids` key, nested blocks included (the top `id` is its own).
+fn collect_refs(values: &Value, top: bool, refs: &mut Vec<String>) {
+    match values {
+        Value::Object(map) => {
+            for (key, value) in map {
+                if top && key == "id" {
+                    continue;
+                }
+                if key.ends_with("_id") || key.ends_with("_ids") {
+                    let ids: Vec<&Value> = match value {
+                        Value::Array(items) => items.iter().collect(),
+                        other => vec![other],
+                    };
+                    for id in ids.into_iter().filter_map(Value::as_str) {
+                        if !id.is_empty() && !refs.iter().any(|known| known == id) {
+                            refs.push(id.to_string());
+                        }
+                    }
+                } else if value.is_object() || value.is_array() {
+                    collect_refs(value, false, refs);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_refs(item, false, refs);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Resource types that hold other resources on a diagram: networks, then subnets.
+pub fn network_rank(kind: &str, name: &str) -> Option<u8> {
+    // Generic resources (terraform_data, null_resource) say what they stand for in their name.
+    let kind = if kind == "terraform_data" || kind == "null_resource" {
+        name.to_lowercase()
+    } else {
+        kind.to_lowercase()
+    };
+    let excluded = [
+        "interface",
+        "acl",
+        "security",
+        "peering",
+        "route",
+        "gateway",
+        "endpoint",
+    ];
+    if excluded.iter().any(|word| kind.contains(word)) {
+        return None;
+    }
+    if kind.contains("subnet") {
+        Some(1)
+    } else if kind.contains("vpc") || kind.contains("network") || kind.contains("vnet") {
+        Some(0)
+    } else {
+        None
     }
 }
 
@@ -205,6 +272,8 @@ fn parse_address(address: &str) -> Option<StateResource> {
         name,
         ip: None,
         label: None,
+        id: None,
+        refs: Vec::new(),
     })
 }
 
