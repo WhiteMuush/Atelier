@@ -498,6 +498,8 @@ mod tests {
                 binary: "terraform",
                 workspace: "default".into(),
                 initialized: false,
+                workspaces: Vec::new(),
+                resources: Ok(Vec::new()),
             })),
             ..Snapshot::default()
         };

@@ -142,6 +142,8 @@ pub struct Terraform {
     pub binary: &'static str,
     pub workspace: SharedString,
     pub initialized: bool,
+    pub workspaces: Vec<(String, bool)>,
+    pub resources: Result<Vec<crate::terraform::StateResource>, SharedString>,
 }
 
 pub struct Helm {
@@ -214,6 +216,24 @@ pub async fn run_with_timeout(
     args: &[impl AsRef<OsStr>],
     timeout: Duration,
 ) -> Result<String> {
+    let output = run_output(executor, cwd, program, args, timeout).await?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(anyhow!("{}", error_message(&stderr)))
+    }
+}
+
+/// Runs `program` and returns its output whatever the exit status, for tools that print their
+/// errors as JSON on stdout (`terraform validate -json`, `plan -json`).
+pub async fn run_output(
+    executor: &BackgroundExecutor,
+    cwd: &Path,
+    program: &str,
+    args: &[impl AsRef<OsStr>],
+    timeout: Duration,
+) -> Result<std::process::Output> {
     let mut command = util::command::new_command(program);
     command
         .args(args)
@@ -236,13 +256,7 @@ pub async fn run_with_timeout(
         },
     )
     .await?;
-
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(anyhow!("{}", error_message(&stderr)))
-    }
+    Ok(output)
 }
 
 /// The first line of `stderr` meant for a person.
@@ -703,10 +717,26 @@ async fn probe_terraform(executor: &BackgroundExecutor, root: &Path) -> Probe<Te
         .await
         .map(|workspace| workspace.trim().to_string())
         .unwrap_or_else(|_| "default".to_string());
+    let initialized = root.join(".terraform").is_dir();
+    let (workspaces, resources) = if initialized {
+        let workspaces = run(executor, root, binary, &["workspace", "list"])
+            .await
+            .map(|output| crate::terraform::parse_workspaces(&output))
+            .unwrap_or_default();
+        let resources = run(executor, root, binary, &["state", "list"])
+            .await
+            .map(|output| crate::terraform::parse_state_list(&output))
+            .map_err(to_shared);
+        (workspaces, resources)
+    } else {
+        (Vec::new(), Ok(Vec::new()))
+    };
     Some(Ok(Terraform {
         binary,
         workspace: workspace.into(),
-        initialized: root.join(".terraform").is_dir(),
+        initialized,
+        workspaces,
+        resources,
     }))
 }
 

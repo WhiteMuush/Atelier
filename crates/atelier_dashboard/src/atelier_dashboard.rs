@@ -20,6 +20,8 @@ mod production;
 mod security;
 mod skills;
 mod state;
+mod terraform;
+mod terraform_view;
 
 use editor::Editor;
 use gpui::{
@@ -181,6 +183,7 @@ pub struct DashboardPanel {
     port_forwards: Vec<kube_actions::RunningForward>,
     next_forward_id: usize,
     images_open: bool,
+    terraform: terraform_view::TerraformView,
 }
 
 impl DashboardPanel {
@@ -205,6 +208,7 @@ impl DashboardPanel {
                     port_forwards: Vec::new(),
                     next_forward_id: 0,
                     images_open: false,
+                    terraform: Default::default(),
                 }
             }))
         })?
@@ -895,62 +899,6 @@ impl DashboardPanel {
             anyhow::Ok(())
         })
         .detach_and_log_err(cx);
-    }
-
-    fn render_terraform(
-        &self,
-        probe: &Probe<probes::Terraform>,
-        cx: &mut Context<Self>,
-    ) -> (Vec<AnyElement>, Vec<AnyElement>) {
-        let terraform = match probe {
-            None => return (Vec::new(), Vec::new()),
-            Some(Err(error)) => return (Vec::new(), vec![message(error.clone())]),
-            Some(Ok(terraform)) => terraform,
-        };
-        let binary = terraform.binary;
-
-        let header_actions = if terraform.initialized {
-            vec![
-                self.terminal_button(
-                    "terraform-plan",
-                    IconName::FileDiff,
-                    "Plan",
-                    format!("{binary} plan"),
-                    cx,
-                ),
-                self.terminal_button(
-                    "terraform-apply",
-                    IconName::PlayOutlined,
-                    "Apply",
-                    format!("{binary} apply"),
-                    cx,
-                ),
-            ]
-        } else {
-            vec![self.terminal_button(
-                "terraform-init",
-                IconName::Download,
-                "Init",
-                format!("{binary} init"),
-                cx,
-            )]
-        };
-
-        let (color, detail) = if terraform.initialized {
-            (Color::Success, "initialized")
-        } else {
-            (Color::Warning, "not initialized")
-        };
-        let rows = vec![
-            row(
-                "terraform-workspace",
-                Some(color),
-                terraform.workspace.clone(),
-                detail,
-            )
-            .into_any_element(),
-        ];
-        (header_actions, rows)
     }
 }
 
