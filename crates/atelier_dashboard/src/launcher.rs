@@ -35,7 +35,7 @@ pub struct Launcher {
 
 struct Item {
     id: SharedString,
-    icon: IconName,
+    icon: Icon,
     label: SharedString,
     /// `None` for entries without a state, such as the AI agents.
     health: Option<Health>,
@@ -93,13 +93,14 @@ impl Launcher {
     fn items(&self, cx: &App) -> Vec<Item> {
         let state = self.state.read(cx);
         let visible = state.visible_tool();
+        let provider = state.ci_provider();
         let mut items: Vec<Item> = crate::Tool::ALL
             .into_iter()
             .filter_map(|tool| {
                 let summary = state.summary(tool)?;
                 Some(Item {
                     id: tool.label().into(),
-                    icon: tool.icon(),
+                    icon: tool.icon(provider),
                     label: tool.label().into(),
                     health: Some(summary.health),
                     count: summary.count,
@@ -112,7 +113,7 @@ impl Launcher {
             0,
             Item {
                 id: "map".into(),
-                icon: IconName::Blocks,
+                icon: Icon::new(IconName::Blocks),
                 label: "Map".into(),
                 health: None,
                 count: None,
@@ -123,7 +124,7 @@ impl Launcher {
         if !DisableAiSettings::get_global(cx).disable_ai {
             items.push(Item {
                 id: "agents".into(),
-                icon: IconName::Sparkle,
+                icon: Icon::new(IconName::Sparkle),
                 label: "Agents".into(),
                 health: None,
                 count: None,
@@ -211,7 +212,7 @@ impl Launcher {
                         .when_some(item.health, |this, health| {
                             this.child(Indicator::dot().color(health.color()))
                         })
-                        .child(Icon::new(item.icon).size(IconSize::Small).color(color))
+                        .child(item.icon.size(IconSize::Small).color(color))
                         .child(Label::new(item.label).color(color))
                         .when_some(item.count, |this, count| {
                             this.child(Label::new(count).color(Color::Muted))

@@ -8,10 +8,11 @@ use gpui::{App, AppContext as _, Context, Entity, SharedString, Subscription, Ta
 use project::{Project, git_store::GitStoreEvent};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use ui::{Color, IconName};
+use ui::{Color, Icon, IconName};
 use util::ResultExt as _;
 
 use crate::{
+    pipeline::Provider,
     probes::{self, Kubernetes, RunState, Snapshot},
     security::{self, Finding, Severity},
 };
@@ -54,15 +55,26 @@ impl Tool {
         }
     }
 
-    pub fn icon(self) -> IconName {
-        match self {
-            Tool::Ci => IconName::Rerun,
-            Tool::Docker => IconName::Box,
-            Tool::Kubernetes => IconName::Server,
-            Tool::Helm => IconName::Blocks,
-            Tool::Terraform => IconName::FileCode,
-            Tool::Ansible => IconName::ListTree,
-            Tool::Security => IconName::Lock,
+    /// The logo of the tool, drawn in the theme's text color so it reads on light and dark.
+    /// The CI has none until its provider is known.
+    pub fn logo(self, provider: Option<Provider>) -> Option<&'static str> {
+        Some(match (self, provider) {
+            (Tool::Ci, Some(Provider::GitHub)) => "icons/logos/github_actions.svg",
+            (Tool::Ci, Some(Provider::GitLab)) => "icons/logos/gitlab.svg",
+            (Tool::Ci, None) => return None,
+            (Tool::Docker, _) => "icons/logos/docker.svg",
+            (Tool::Kubernetes, _) => "icons/logos/kubernetes.svg",
+            (Tool::Helm, _) => "icons/logos/helm.svg",
+            (Tool::Terraform, _) => "icons/logos/terraform.svg",
+            (Tool::Ansible, _) => "icons/logos/ansible.svg",
+            (Tool::Security, _) => "icons/logos/trivy.svg",
+        })
+    }
+
+    pub fn icon(self, provider: Option<Provider>) -> Icon {
+        match self.logo(provider) {
+            Some(logo) => Icon::from_path(logo),
+            None => Icon::new(IconName::Rerun),
         }
     }
 }
@@ -362,6 +374,10 @@ impl DevOpsState {
         });
     }
 
+    pub fn ci_provider(&self) -> Option<Provider> {
+        self.snapshot.as_ref()?.ci_provider
+    }
+
     /// The active tool, or the first relevant one when the active tool does not apply.
     pub fn visible_tool(&self) -> Option<Tool> {
         if self.summary(self.active_tool).is_some() {
@@ -534,6 +550,17 @@ mod tests {
             assert!(state.security.is_none());
             assert!(!state.scanning);
         });
+    }
+
+    #[test]
+    fn every_tool_has_an_embedded_logo() {
+        let icons = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        for provider in [Provider::GitHub, Provider::GitLab] {
+            for tool in Tool::ALL {
+                let logo = tool.logo(Some(provider)).expect("the tool has a logo");
+                assert!(icons.join(logo).is_file(), "{logo}");
+            }
+        }
     }
 
     #[test]

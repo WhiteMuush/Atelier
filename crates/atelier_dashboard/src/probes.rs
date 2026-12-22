@@ -8,6 +8,8 @@ use anyhow::{Context as _, Result, anyhow};
 use gpui::{BackgroundExecutor, SharedString};
 use serde::Deserialize;
 
+use crate::pipeline::Provider;
+
 // Cluster and CI commands can hang on an unreachable server; the dashboard must stay responsive.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -29,6 +31,7 @@ pub struct Snapshot {
     pub ansible: Probe<Ansible>,
     pub helm: Probe<Helm>,
     pub ci: Probe<Vec<CiRun>>,
+    pub ci_provider: Option<Provider>,
 }
 
 pub struct Docker {
@@ -427,6 +430,7 @@ pub async fn snapshot(executor: BackgroundExecutor, root: PathBuf) -> Snapshot {
         ansible,
         helm,
         ci,
+        ci_provider: crate::pipeline::config_files(&root).map(|(provider, _)| provider),
     }
 }
 

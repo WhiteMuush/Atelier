@@ -445,6 +445,13 @@ impl DashboardPanel {
                 h_flex()
                     .min_w_0()
                     .gap_2()
+                    .when_some(tool, |this, tool| {
+                        this.child(
+                            tool.icon(self.state.read(cx).ci_provider())
+                                .size(IconSize::Small)
+                                .color(Color::Muted),
+                        )
+                    })
                     .child(Label::new(title).size(LabelSize::Small))
                     .when_some(project_name, |this, name| {
                         this.child(

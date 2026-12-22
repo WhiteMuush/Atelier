@@ -640,6 +640,16 @@ impl PipelineModal {
                                         CardState::Failed => Color::Error,
                                     },
                                 ))
+                                .when_some(
+                                    job.tool().and_then(|tool| tool.logo(None)),
+                                    |row, logo| {
+                                        row.child(
+                                            Icon::from_path(logo)
+                                                .size(IconSize::Small)
+                                                .color(Color::Muted),
+                                        )
+                                    },
+                                )
                                 .child(
                                     Label::new(job.name.clone())
                                         .size(LabelSize::Small)
