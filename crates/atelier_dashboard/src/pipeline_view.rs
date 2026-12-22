@@ -23,11 +23,11 @@ use crate::{
     probes, skills,
 };
 
-const CARD_WIDTH: f32 = 210.;
-const CARD_HEIGHT: f32 = 78.;
-const COLUMN_GAP: f32 = 96.;
-const ROW_GAP: f32 = 18.;
-const PADDING: f32 = 32.;
+const CARD_WIDTH: f32 = 228.;
+const CARD_HEIGHT: f32 = 100.;
+const COLUMN_GAP: f32 = 120.;
+const ROW_GAP: f32 = 24.;
+const PADDING: f32 = 48.;
 const TITLE_HEIGHT: f32 = 30.;
 const STEP: f32 = 1.4;
 const PAUSE: f32 = 1.8;
@@ -554,7 +554,7 @@ impl PipelineModal {
             let border = match card_state {
                 CardState::Waiting => colors.border,
                 CardState::Running => status.info.opacity(0.5 + pulse * 0.5),
-                CardState::Done => status.success,
+                CardState::Done => status.success.opacity(0.6),
                 CardState::Failed => status.error,
             };
             let hovered = self.hovered == Some(index);
@@ -565,9 +565,10 @@ impl PipelineModal {
                 .top(positions[index].y)
                 .w(px(CARD_WIDTH))
                 .h(px(CARD_HEIGHT))
-                .p_2()
-                .rounded_md()
-                .border_2()
+                .p_3()
+                .overflow_hidden()
+                .rounded_lg()
+                .border_1()
                 .border_color(border)
                 .bg(if hovered {
                     colors.element_hover
@@ -656,9 +657,10 @@ impl PipelineModal {
                     .top(position.y)
                     .w(px(CARD_WIDTH))
                     .h(px(CARD_HEIGHT))
-                    .p_2()
-                    .rounded_md()
-                    .border_2()
+                    .p_3()
+                    .overflow_hidden()
+                    .rounded_lg()
+                    .border_1()
                     .border_dashed()
                     .border_color(status.warning.opacity(0.7))
                     .child(
