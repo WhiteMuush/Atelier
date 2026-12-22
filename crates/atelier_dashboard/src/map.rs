@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 
 use crate::{
+    Tool,
     ansible::Inventory,
     pipeline::{Check, Pipeline, Role},
     probes::Workload,
@@ -93,6 +94,8 @@ pub struct Node {
     pub parent: Option<usize>,
     /// Drawn as a zone that holds other cards, not as a card.
     pub zone: bool,
+    /// What a CI job does, or what a missing one would do.
+    pub role: Option<Role>,
 }
 
 impl Node {
@@ -112,6 +115,7 @@ impl Node {
             prompt: None,
             parent: None,
             zone: false,
+            role: None,
         }
     }
 
@@ -124,6 +128,41 @@ impl Node {
              already in the repository, keep the change minimal, and explain what you changed."
         ));
         node
+    }
+
+    /// Whether the card belongs to `tool`, by itself: zones follow what they hold.
+    fn concerns(&self, tool: Tool) -> bool {
+        let chart =
+            matches!(&self.target, Target::File { path, .. } if path.ends_with("Chart.yaml"));
+        match tool {
+            Tool::Ci => self.layer == Layer::Ci && !self.zone,
+            Tool::Docker => {
+                matches!(
+                    self.target,
+                    Target::Container { .. } | Target::DanglingImages
+                ) || self.layer == Layer::Build && !self.zone && !chart
+            }
+            Tool::Kubernetes => {
+                matches!(self.target, Target::Workload { .. }) || self.role == Some(Role::Deploy)
+            }
+            Tool::Helm => chart || matches!(self.target, Target::Release { .. }),
+            Tool::Terraform => matches!(
+                self.target,
+                Target::Resource { .. }
+                    | Target::Machine {
+                        address: Some(_),
+                        ..
+                    }
+            ),
+            Tool::Ansible => matches!(
+                self.target,
+                Target::Playbook { .. } | Target::Machine { host: Some(_), .. }
+            ),
+            Tool::Security => matches!(
+                self.role,
+                Some(Role::Security | Role::Lint | Role::SupplyChain)
+            ),
+        }
     }
 
     /// Adds a problem: the card turns orange, or red for `error`, and never back to fine.
@@ -228,6 +267,24 @@ impl Map {
             guard += 1;
         }
         index
+    }
+
+    /// Which nodes belong to `tool`, with the zones around them. `None` when none does.
+    pub fn focus(&self, tool: Tool) -> Option<Vec<bool>> {
+        let mut focus = vec![false; self.nodes.len()];
+        for (index, node) in self.nodes.iter().enumerate() {
+            if !node.concerns(tool) {
+                continue;
+            }
+            let mut current = Some(index);
+            while let Some(index) = current
+                && !focus[index]
+            {
+                focus[index] = true;
+                current = self.nodes[index].parent;
+            }
+        }
+        focus.contains(&true).then_some(focus)
     }
 
     /// What the diagram shows: only what is in place unless `suggestions` adds what to add
@@ -361,6 +418,28 @@ pub struct Metrics {
     pub columns: usize,
 }
 
+/// The scroll offset that brings the focused cards to the middle of a `(width, height)` view,
+/// or their top-left corner in view when they do not fit.
+pub fn offset_to_focus(rects: &[Rect], focus: &[bool], view: (f32, f32)) -> (f32, f32) {
+    let focused = || {
+        rects
+            .iter()
+            .zip(focus)
+            .filter_map(|(rect, focused)| focused.then_some(rect))
+    };
+    let offset = |start: f32, end: f32, view: f32| {
+        if start > end {
+            return 0.;
+        }
+        (((view - (end - start)) / 2.).max(0.) - start).min(0.)
+    };
+    let left = focused().map(|rect| rect.x).fold(f32::MAX, f32::min);
+    let right = focused().map(|rect| rect.x + rect.w).fold(0., f32::max);
+    let top = focused().map(|rect| rect.y).fold(f32::MAX, f32::min);
+    let bottom = focused().map(|rect| rect.y + rect.h).fold(0., f32::max);
+    (offset(left, right, view.0), offset(top, bottom, view.1))
+}
+
 /// Sizes `index` and its zones; children are packed in rows that wrap.
 fn measure(
     index: usize,
@@ -464,6 +543,7 @@ pub fn build(input: Input) -> Map {
                         line: job.line,
                     },
                 );
+                node.role = Some(job.role);
                 if job.role == Role::Deploy && job.environment.is_none() {
                     node.flag(
                         "Deploys without a declared environment: no approval gate",
@@ -478,14 +558,13 @@ pub fn build(input: Input) -> Map {
                 }
             }
             for check in checks.iter().filter(|check| !check.passed) {
-                map.push_in(
-                    ci,
-                    Node::ghost(
-                        Layer::Ci,
-                        check.label,
-                        "The DevSecOps audit of the pipeline expects it.",
-                    ),
+                let mut ghost = Node::ghost(
+                    Layer::Ci,
+                    check.label,
+                    "The DevSecOps audit of the pipeline expects it.",
                 );
+                ghost.role = check.missing_role;
+                map.push_in(ci, ghost);
             }
         }
         None => {
@@ -1240,6 +1319,54 @@ mod tests {
         );
         let (edge, _) = find(&map, "edge");
         assert_eq!(map.edges, [(chart, edge)]);
+    }
+
+    #[test]
+    fn each_tool_owns_its_cards_and_the_zones_around_them() {
+        let map = build(input());
+        let titles = |tool: Tool| -> Vec<&str> {
+            let focus = map.focus(tool).unwrap_or_default();
+            map.nodes
+                .iter()
+                .zip(focus)
+                .filter(|(node, focused)| *focused && !node.zone)
+                .map(|(node, _)| node.title.as_str())
+                .collect()
+        };
+        assert_eq!(titles(Tool::Security), ["Secret scanning"]);
+        assert_eq!(titles(Tool::Kubernetes), ["deploy", "api"]);
+        assert!(titles(Tool::Docker).contains(&"shop-web"));
+        assert_eq!(
+            titles(Tool::Ansible),
+            ["web", "bastion", "site.yml", "old.yml"]
+        );
+        assert!(titles(Tool::Terraform).contains(&"worker"));
+        assert!(!titles(Tool::Terraform).contains(&"bastion"));
+
+        let focus = map.focus(Tool::Kubernetes).expect("a workload runs");
+        let (cluster, _) = find(&map, "Kubernetes");
+        let (computer, _) = find(&map, "This computer");
+        assert!(focus[cluster] && !focus[computer]);
+        assert_eq!(build(Input::default()).focus(Tool::Helm), None);
+    }
+
+    #[test]
+    fn opens_on_the_focused_cards() {
+        let rect = |x: f32, y: f32| Rect {
+            x,
+            y,
+            w: 100.,
+            h: 50.,
+        };
+        let rects = [rect(0., 0.), rect(1000., 600.)];
+        let to = |focus: &[bool]| offset_to_focus(&rects, focus, (500., 250.));
+        assert_eq!(to(&[false, true]), (-800., -500.));
+        assert_eq!(to(&[true, false]), (0., 0.));
+        assert_eq!(to(&[false, false]), (0., 0.));
+        assert_eq!(
+            offset_to_focus(&rects[1..], &[true], (60., 30.)),
+            (-1000., -600.)
+        );
     }
 
     #[test]

@@ -15,7 +15,7 @@ use util::ResultExt as _;
 use workspace::{ModalView, OpenOptions, Workspace};
 
 use crate::{
-    DevOpsState, agent, ansible, commands,
+    DevOpsState, Tool, agent, ansible, commands,
     map::{self, Input, Layer, Map, Node, Status, Target},
     motion,
     pan::Pan,
@@ -54,6 +54,12 @@ pub struct MapModal {
     hovered: Option<usize>,
     problems: bool,
     suggestions: bool,
+    /// The tool the map was opened from: its cards stand out until "Whole chain".
+    tool: Option<Tool>,
+    /// The view still has to move to the cards of `tool`.
+    centering: bool,
+    /// `map` holds what the tools answered, not only what the files say.
+    complete: bool,
     status: Option<(SharedString, Color)>,
     scroll: ScrollHandle,
     pan: Pan,
@@ -234,6 +240,7 @@ impl MapModal {
         workspace: WeakEntity<Workspace>,
         state: Entity<DevOpsState>,
         root: PathBuf,
+        tool: Option<Tool>,
         cx: &mut Context<Self>,
     ) -> Self {
         let observe = cx.observe(&state, |this, _, cx| this.rebuild(cx));
@@ -250,7 +257,11 @@ impl MapModal {
             selected: Vec::new(),
             hovered: None,
             problems: false,
-            suggestions: false,
+            // The security cards are mostly the missing ones.
+            suggestions: tool == Some(Tool::Security),
+            tool,
+            centering: tool.is_some(),
+            complete: false,
             status: None,
             scroll: ScrollHandle::new(),
             pan: Pan::default(),
@@ -284,12 +295,14 @@ impl MapModal {
             }
         }
         let root = self.root.clone();
+        let complete = snapshot.is_some();
         self.build_task = cx.spawn(async move |this, cx| {
             let map = cx
                 .background_spawn(async move { map::build(collect(&root, snapshot.as_deref())) })
                 .await;
             this.update(cx, |this, cx| {
                 this.full = Some(map);
+                this.complete = complete;
                 this.apply_view(cx);
             })
             .log_err();
@@ -498,6 +511,24 @@ impl MapModal {
         )
     }
 
+    /// Scrolls to the cards of the tool once, when both the cards and the size of the view are known.
+    fn center_on_tool(&mut self) {
+        let (Some(tool), Some(map)) = (self.tool, &self.map) else {
+            return;
+        };
+        let view = self.scroll.bounds().size;
+        if !self.centering || !self.complete || view.width <= px(0.) {
+            return;
+        }
+        self.centering = false;
+        if let Some(focus) = map.focus(tool) {
+            let (rects, ..) = map.layout(METRICS);
+            let view = (f32::from(view.width), f32::from(view.height));
+            let (x, y) = map::offset_to_focus(&rects, &focus, view);
+            self.scroll.set_offset(point(px(x), px(y)));
+        }
+    }
+
     fn render_empty(&self, cx: &mut Context<Self>) -> AnyElement {
         let snapshot = self.state.read(cx).snapshot.clone();
         let kubernetes_error =
@@ -551,6 +582,11 @@ impl MapModal {
             [one] => Some(*one),
             _ => None,
         });
+        let tool_focus = self.tool.and_then(|tool| map.focus(tool));
+        let faded = |index: usize| {
+            let outside = tool_focus.as_ref().is_some_and(|focus| !focus[index]);
+            if outside { 0.35 } else { 1. }
+        };
         let connected = |index: usize| {
             focus.is_some_and(|focus| {
                 focus == index
@@ -810,7 +846,7 @@ impl MapModal {
                         } else {
                             colors.surface_background
                         })
-                        .opacity(appear * if dimmed { 0.55 } else { 1. })
+                        .opacity(appear * faded(index) * if dimmed { 0.55 } else { 1. })
                         .child(header)
                         .into_any_element();
                 }
@@ -850,6 +886,7 @@ impl MapModal {
                     })
                     .opacity(
                         appear
+                            * faded(index)
                             * if dimmed {
                                 0.3
                             } else if node.status == Status::Remove {
@@ -1352,6 +1389,7 @@ impl MapModal {
 
 impl Render for MapModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.center_on_tool();
         let viewport = window.viewport_size();
         let counts = self.full.as_ref().map(Map::counts);
         let (fix, suggest) = counts.map_or((0, 0), |(_, fix, add, remove)| (fix, add + remove));
@@ -1443,6 +1481,17 @@ impl Render for MapModal {
                     .child(
                         h_flex()
                             .gap_1()
+                            .when(self.tool.is_some(), |row| {
+                                row.child(
+                                    Button::new("map-whole-chain", "Whole chain")
+                                        .label_size(LabelSize::Small)
+                                        .tooltip(Tooltip::text("Show every tool at full strength"))
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.tool = None;
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .child(problems_button)
                             .child(suggestions_button)
                             .child(

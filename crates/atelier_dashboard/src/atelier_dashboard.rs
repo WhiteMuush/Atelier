@@ -84,6 +84,14 @@ pub struct OpenTool {
     pub tool: Tool,
 }
 
+/// Shows the map centered on one tool, with the rest of the chain faded.
+#[derive(PartialEq, Clone, Default, Debug, Deserialize, JsonSchema, Action)]
+#[action(namespace = atelier_dashboard)]
+#[serde(deny_unknown_fields)]
+pub struct ShowToolMap {
+    pub tool: Tool,
+}
+
 pub fn init(cx: &mut App) {
     agent::init(cx);
     cx.observe_new(|workspace: &mut Workspace, window, cx| {
@@ -102,7 +110,12 @@ pub fn init(cx: &mut App) {
         });
         workspace.register_action(open_tool);
         workspace.register_action(show_pipeline);
-        workspace.register_action(show_map);
+        workspace.register_action(|workspace, _: &ShowMap, window, cx| {
+            show_map(workspace, None, window, cx)
+        });
+        workspace.register_action(|workspace, action: &ShowToolMap, window, cx| {
+            show_map(workspace, Some(action.tool), window, cx)
+        });
         workspace.register_action(|workspace, _: &ToggleLauncher, _, cx| {
             if let Some(launcher) = workspace.status_bar().read(cx).item_of_type::<Launcher>() {
                 launcher.update(cx, |launcher, cx| launcher.toggle(cx));
@@ -143,7 +156,7 @@ fn show_pipeline(
 
 fn show_map(
     workspace: &mut Workspace,
-    _: &ShowMap,
+    tool: Option<Tool>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
@@ -155,7 +168,7 @@ fn show_map(
     };
     let handle = cx.weak_entity();
     workspace.toggle_modal(window, cx, |_, cx| {
-        map_view::MapModal::new(handle, state, root, cx)
+        map_view::MapModal::new(handle, state, root, tool, cx)
     });
 }
 
@@ -500,22 +513,27 @@ impl DashboardPanel {
                         Button::new("atelier-show-map", "Map")
                             .label_size(LabelSize::Small)
                             .start_icon(Icon::new(IconName::Blocks).size(IconSize::XSmall))
-                            .tooltip(Tooltip::text(
-                                "The whole DevOps chain: what is in place, to fix, to add, to remove",
-                            ))
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(ShowMap.boxed_clone(), cx)
+                            .tooltip(Tooltip::text(match tool {
+                                Some(tool) => format!("Open the map on {}", tool.label()),
+                                None => "Open the map of the project".to_string(),
+                            }))
+                            .on_click(move |_, window, cx| {
+                                let action = match tool {
+                                    Some(tool) => ShowToolMap { tool }.boxed_clone(),
+                                    None => ShowMap.boxed_clone(),
+                                };
+                                window.dispatch_action(action, cx)
                             }),
                     )
                     .children(actions)
                     .child(
-                    IconButton::new("atelier-dashboard-refresh", IconName::RotateCw)
-                        .icon_size(IconSize::Small)
-                        .icon_color(Color::Muted)
-                        .disabled(refreshing)
-                        .tooltip(Tooltip::text("Refresh"))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh(cx))),
-                ),
+                        IconButton::new("atelier-dashboard-refresh", IconName::RotateCw)
+                            .icon_size(IconSize::Small)
+                            .icon_color(Color::Muted)
+                            .disabled(refreshing)
+                            .tooltip(Tooltip::text("Refresh"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh(cx))),
+                    ),
             )
     }
 
