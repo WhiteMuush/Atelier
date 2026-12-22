@@ -71,6 +71,8 @@ actions!(
         ShowPipeline,
         /// Shows the map of the project's whole DevOps chain, with what to fix, add or remove.
         ShowMap,
+        /// Shows the pipeline diagram at its normal size again.
+        ResetZoom,
     ]
 );
 

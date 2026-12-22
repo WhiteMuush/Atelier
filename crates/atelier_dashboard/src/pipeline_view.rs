@@ -8,17 +8,18 @@ use std::{
 use editor::Editor;
 use gpui::{
     Bounds, DismissEvent, EventEmitter, FocusHandle, Focusable, Hsla, PathBuilder, Pixels, Point,
-    ScrollHandle, Task, WeakEntity, canvas, point, px, quad, size,
+    ScrollEvent, ScrollHandle, Task, WeakEntity, canvas, point, px, quad, size,
 };
-use ui::{Tooltip, prelude::*};
+use ui::{Tooltip, prelude::*, utils::WithRemSize};
 use util::ResultExt as _;
 use workspace::{ModalView, OpenOptions, Workspace};
 
 use crate::{
-    agent,
+    ResetZoom, agent,
     ci::{self, LintFinding},
     live::{self, LiveRun, LiveStatus},
     log_view,
+    pan::{self, Pan},
     pipeline::{self, Check, Pipeline, Role},
     probes, skills,
 };
@@ -64,7 +65,8 @@ pub struct PipelineModal {
     hovered: Option<usize>,
     loaded_at: Instant,
     scroll: ScrollHandle,
-    pan: crate::pan::Pan,
+    pan: Pan,
+    zoom: f32,
     focus_handle: FocusHandle,
     mode: Mode,
     live_run: Option<LiveRun>,
@@ -131,7 +133,8 @@ impl PipelineModal {
             hovered: None,
             loaded_at: Instant::now(),
             scroll: ScrollHandle::new(),
-            pan: Default::default(),
+            pan: Pan::default(),
+            zoom: 1.,
             focus_handle: cx.focus_handle(),
             mode: Mode::Simulation,
             live_run: None,
@@ -277,6 +280,32 @@ impl PipelineModal {
         cx.notify();
     }
 
+    fn zoom_with_wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        if !event.modifiers.secondary(cx) {
+            return;
+        }
+        // Past the bounds too: the wheel must not start scrolling while Ctrl is held.
+        cx.stop_propagation();
+        let zoom = pan::zoom_after(self.zoom, &event.delta);
+        self.set_zoom(zoom, event.position - self.scroll.bounds().origin, cx);
+    }
+
+    fn reset_zoom(&mut self, _: &ResetZoom, _: &mut Window, cx: &mut Context<Self>) {
+        let view = self.scroll.bounds().size;
+        self.set_zoom(1., point(view.width / 2., view.height / 2.), cx);
+    }
+
+    fn set_zoom(&mut self, zoom: f32, around: Point<Pixels>, cx: &mut Context<Self>) {
+        if zoom == self.zoom {
+            return;
+        }
+        let ratio = zoom / self.zoom;
+        self.scroll
+            .set_offset(pan::offset_after_zoom(self.scroll.offset(), around, ratio));
+        self.zoom = zoom;
+        cx.notify();
+    }
+
     fn cancel(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(DismissEvent);
     }
@@ -352,7 +381,7 @@ impl PipelineModal {
             .log_err();
     }
 
-    /// Top-left corner of every card, ghosts after the jobs of their column.
+    /// Top-left corner of every card at the current zoom, ghosts after the jobs of their column.
     fn positions(
         &self,
         pipeline: &Pipeline,
@@ -367,6 +396,7 @@ impl PipelineModal {
                         .count()
             })
             .collect();
+        let at = |x: f32, y: f32| point(px(x * self.zoom), px(y * self.zoom));
         let tallest = column_sizes.iter().copied().max().unwrap_or(1) as f32;
         let content_height = tallest * CARD_HEIGHT + (tallest - 1.).max(0.) * ROW_GAP;
         let mut jobs = vec![point(px(0.), px(0.)); pipeline.jobs.len()];
@@ -378,7 +408,7 @@ impl PipelineModal {
             let top = PADDING + TITLE_HEIGHT + (content_height - height) / 2.;
             let y = |row: usize| top + row as f32 * (CARD_HEIGHT + ROW_GAP);
             for (row, &index) in indices.iter().enumerate() {
-                jobs[index] = point(px(x), px(y(row)));
+                jobs[index] = at(x, y(row));
             }
             for (offset, _) in self
                 .ghosts
@@ -386,13 +416,13 @@ impl PipelineModal {
                 .filter(|ghost| ghost.column == column)
                 .enumerate()
             {
-                ghosts.push(point(px(x), px(y(indices.len() + offset))));
+                ghosts.push(at(x, y(indices.len() + offset)));
             }
         }
         let width =
             PADDING * 2. + pipeline.layout.len() as f32 * (CARD_WIDTH + COLUMN_GAP) - COLUMN_GAP;
         let height = PADDING * 2. + TITLE_HEIGHT + content_height;
-        (jobs, ghosts, px(width), px(height))
+        (jobs, ghosts, px(width * self.zoom), px(height * self.zoom))
     }
 
     fn render_diagram(
@@ -402,6 +432,7 @@ impl PipelineModal {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (positions, ghost_positions, width, height) = self.positions(pipeline);
+        let zoom = self.zoom;
         let columns = pipeline.layout.len();
         let column_of: Vec<usize> = {
             let mut column_of = vec![0; pipeline.jobs.len()];
@@ -446,8 +477,9 @@ impl PipelineModal {
             .iter()
             .enumerate()
             .map(|(edge_index, &(from, to))| {
-                let start = positions[from] + point(px(CARD_WIDTH), px(CARD_HEIGHT / 2.));
-                let end = positions[to] + point(px(0.), px(CARD_HEIGHT / 2.));
+                let start =
+                    positions[from] + point(px(CARD_WIDTH * zoom), px(CARD_HEIGHT * zoom / 2.));
+                let end = positions[to] + point(px(0.), px(CARD_HEIGHT * zoom / 2.));
                 let highlighted = self
                     .hovered
                     .is_some_and(|hovered| hovered == from || hovered == to);
@@ -485,10 +517,11 @@ impl PipelineModal {
                 let origin = bounds.origin;
                 for (start, end, highlighted, progress, color) in &edges {
                     let (start, end) = (*start + origin, *end + origin);
-                    let bend = px(COLUMN_GAP * 0.55);
+                    let bend = px(COLUMN_GAP * zoom * 0.55);
                     let (control_a, control_b) =
                         (start + point(bend, px(0.)), end - point(bend, px(0.)));
-                    let mut builder = PathBuilder::stroke(px(if *highlighted { 2.5 } else { 1.5 }));
+                    let mut builder =
+                        PathBuilder::stroke(px(if *highlighted { 2.5 } else { 1.5 } * zoom));
                     builder.move_to(start);
                     builder.cubic_bezier_to(end, control_a, control_b);
                     if let Ok(path) = builder.build() {
@@ -498,7 +531,7 @@ impl PipelineModal {
                         for (trail, alpha) in [(0., 1.), (0.06, 0.6), (0.12, 0.3)] {
                             let t = (progress - trail).clamp(0., 1.);
                             let at = bezier(start, control_a, control_b, end, t);
-                            let radius = px(4.5 - trail * 15.);
+                            let radius = px((4.5 - trail * 15.) * zoom);
                             let dot = Bounds::new(
                                 at - point(radius, radius),
                                 size(radius * 2., radius * 2.),
@@ -525,9 +558,11 @@ impl PipelineModal {
         let titles = pipeline.columns.iter().enumerate().map(|(column, title)| {
             div()
                 .absolute()
-                .left(px(PADDING + column as f32 * (CARD_WIDTH + COLUMN_GAP)))
-                .top(px(PADDING))
-                .w(px(CARD_WIDTH))
+                .left(px(
+                    (PADDING + column as f32 * (CARD_WIDTH + COLUMN_GAP)) * zoom
+                ))
+                .top(px(PADDING * zoom))
+                .w(px(CARD_WIDTH * zoom))
                 .child(
                     Label::new(title.to_uppercase())
                         .size(LabelSize::XSmall)
@@ -563,8 +598,8 @@ impl PipelineModal {
                 .absolute()
                 .left(positions[index].x)
                 .top(positions[index].y)
-                .w(px(CARD_WIDTH))
-                .h(px(CARD_HEIGHT))
+                .w(px(CARD_WIDTH * zoom))
+                .h(px(CARD_HEIGHT * zoom))
                 .p_3()
                 .overflow_hidden()
                 .rounded_lg()
@@ -655,8 +690,8 @@ impl PipelineModal {
                     .absolute()
                     .left(position.x)
                     .top(position.y)
-                    .w(px(CARD_WIDTH))
-                    .h(px(CARD_HEIGHT))
+                    .w(px(CARD_WIDTH * zoom))
+                    .h(px(CARD_HEIGHT * zoom))
                     .p_3()
                     .overflow_hidden()
                     .rounded_lg()
@@ -723,10 +758,23 @@ impl PipelineModal {
                     .relative()
                     .w(width)
                     .h(height)
+                    .min_w_full()
+                    .min_h_full()
+                    .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                        this.zoom_with_wheel(event, cx)
+                    }))
                     .child(edges_layer)
-                    .children(titles)
-                    .children(cards)
-                    .children(ghosts),
+                    .child(
+                        // Text, icons and paddings are in rems: scaling them follows the cards.
+                        WithRemSize::new(window.rem_size() * zoom)
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .children(titles)
+                            .children(cards)
+                            .children(ghosts),
+                    ),
             )
             .into_any_element()
     }
@@ -998,6 +1046,7 @@ impl Render for PipelineModal {
             .key_context("AtelierPipeline")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(Self::reset_zoom))
             .elevation_3(cx)
             .w(viewport.width * 0.9)
             .h(viewport.height * 0.82)
