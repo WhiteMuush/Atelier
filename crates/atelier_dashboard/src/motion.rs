@@ -4,8 +4,6 @@
 //! and exits run in reverse order (last in, first out). Opacity settles faster than position,
 //! so the bounce reads as motion, not as flicker.
 
-use std::time::Duration;
-
 pub const CAPSULE_MS: f32 = 560.0;
 pub const ITEM_MS: f32 = 640.0;
 /// The items start once the capsule is under way (overlapping action).
@@ -14,8 +12,6 @@ pub const ITEM_STAGGER_MS: f32 = 35.0;
 pub const EXIT_CAPSULE_MS: f32 = 200.0;
 pub const EXIT_ITEM_MS: f32 = 170.0;
 pub const EXIT_STAGGER_MS: f32 = 18.0;
-pub const BOB_PERIOD: Duration = Duration::from_millis(3200);
-pub const BOB_HEIGHT: f32 = 4.0;
 
 /// Damping ratio of the entrance spring: under 1 it overshoots; 0.5 gives one clear bounce
 /// (about 16 %) and a small rebound.
@@ -122,16 +118,6 @@ pub fn frame(delta: f32, part: Part, items: usize, closing: bool) -> Frame {
     }
 }
 
-/// Upward offset of the floating button, from 0 to `BOB_HEIGHT`, over one period.
-pub fn bob(delta: f32) -> f32 {
-    BOB_HEIGHT
-        * ease_in_out_sine(if delta < 0.5 {
-            delta * 2.0
-        } else {
-            2.0 - delta * 2.0
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,12 +183,5 @@ mod tests {
             .opacity;
             assert!((0.0..=1.0).contains(&opacity));
         }
-    }
-
-    #[test]
-    fn bob_rises_then_returns_smoothly() {
-        assert!(bob(0.0).abs() < 1e-6);
-        assert!((bob(0.5) - BOB_HEIGHT).abs() < 1e-4);
-        assert!(bob(1.0).abs() < 1e-4);
     }
 }

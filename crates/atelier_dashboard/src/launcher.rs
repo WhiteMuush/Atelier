@@ -14,7 +14,7 @@ use workspace::{ItemHandle, StatusItemView};
 
 use crate::{
     OpenTool,
-    motion::{self, BOB_PERIOD, Part},
+    motion::{self, Part},
     state::{DevOpsState, Health},
 };
 
@@ -137,7 +137,7 @@ impl Launcher {
     fn render_button(&self, alerts: usize, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors();
         let open = self.phase == Phase::Open;
-        let button = div()
+        div()
             .id("atelier-launcher-button")
             .size(px(48.))
             .rounded_full()
@@ -182,17 +182,7 @@ impl Launcher {
                         ),
                 )
             })
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle(cx)));
-
-        if cx.reduce_motion() {
-            return button.into_any_element();
-        }
-        button
-            .with_animation(
-                "atelier-launcher-bob",
-                Animation::new(BOB_PERIOD).repeat(),
-                |this, delta| this.top(px(-motion::bob(delta))),
-            )
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle(cx)))
             .into_any_element()
     }
 
