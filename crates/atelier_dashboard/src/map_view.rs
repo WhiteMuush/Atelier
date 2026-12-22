@@ -15,7 +15,7 @@ use util::ResultExt as _;
 use workspace::{ModalView, OpenOptions, Workspace};
 
 use crate::{
-    DevOpsState, agent, ansible,
+    DevOpsState, Tool, agent, ansible, commands,
     map::{self, Input, Layer, Map, Node, Status, Target},
     motion,
     pan::Pan,
@@ -54,6 +54,12 @@ pub struct MapModal {
     hovered: Option<usize>,
     problems: bool,
     suggestions: bool,
+    /// The tool the map was opened from: its cards stand out until "Whole chain".
+    tool: Option<Tool>,
+    /// The view still has to move to the cards of `tool`.
+    centering: bool,
+    /// `map` holds what the tools answered, not only what the files say.
+    complete: bool,
     status: Option<(SharedString, Color)>,
     scroll: ScrollHandle,
     pan: Pan,
@@ -103,6 +109,19 @@ fn collect(root: &std::path::Path, snapshot: Option<&Snapshot>) -> Input {
                     .map(String::from)
             });
     }
+    input.charts = probes::chart_dirs(root, 4)
+        .into_iter()
+        .filter_map(|dir| {
+            let path = dir.join("Chart.yaml");
+            let text = std::fs::read_to_string(root.join(&path)).ok()?;
+            let info = commands::chart_info(&text)?;
+            Some(map::Chart {
+                name: info.name,
+                version: info.version,
+                path,
+            })
+        })
+        .collect();
     let Some(snapshot) = snapshot else {
         return input;
     };
@@ -159,12 +178,11 @@ fn collect(root: &std::path::Path, snapshot: Option<&Snapshot>) -> Input {
     {
         input.releases = releases
             .iter()
-            .map(|release| {
-                (
-                    release.name.clone(),
-                    release.status.clone(),
-                    release.chart.clone(),
-                )
+            .map(|release| map::Release {
+                name: release.name.clone(),
+                namespace: release.namespace.clone(),
+                status: release.status.clone(),
+                chart: release.chart.clone(),
             })
             .collect();
     }
@@ -222,6 +240,7 @@ impl MapModal {
         workspace: WeakEntity<Workspace>,
         state: Entity<DevOpsState>,
         root: PathBuf,
+        tool: Option<Tool>,
         cx: &mut Context<Self>,
     ) -> Self {
         let observe = cx.observe(&state, |this, _, cx| this.rebuild(cx));
@@ -238,7 +257,11 @@ impl MapModal {
             selected: Vec::new(),
             hovered: None,
             problems: false,
-            suggestions: false,
+            // The security cards are mostly the missing ones.
+            suggestions: tool == Some(Tool::Security),
+            tool,
+            centering: tool.is_some(),
+            complete: false,
             status: None,
             scroll: ScrollHandle::new(),
             pan: Pan::default(),
@@ -252,6 +275,15 @@ impl MapModal {
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
+        // The state follows the active repository; this window stays on the one it opened for.
+        if self
+            .state
+            .read(cx)
+            .shown_root()
+            .is_some_and(|root| root != self.root)
+        {
+            return;
+        }
         let snapshot: Option<Arc<Snapshot>> = self.state.read(cx).snapshot.clone();
         if let Some(snapshot) = &snapshot {
             if let Some(Ok(docker)) = &snapshot.docker {
@@ -263,12 +295,14 @@ impl MapModal {
             }
         }
         let root = self.root.clone();
+        let complete = snapshot.is_some();
         self.build_task = cx.spawn(async move |this, cx| {
             let map = cx
                 .background_spawn(async move { map::build(collect(&root, snapshot.as_deref())) })
                 .await;
             this.update(cx, |this, cx| {
                 this.full = Some(map);
+                this.complete = complete;
                 this.apply_view(cx);
             })
             .log_err();
@@ -319,6 +353,7 @@ impl MapModal {
             command: Some(command.clone()),
             command_label: command,
             cwd: Some(self.root.clone()),
+            env: probes::kubeconfig_env(&self.root).into_iter().collect(),
             use_new_terminal: true,
             allow_concurrent_runs: true,
             reveal: RevealStrategy::Always,
@@ -476,6 +511,67 @@ impl MapModal {
         )
     }
 
+    /// Scrolls to the cards of the tool once, when both the cards and the size of the view are known.
+    fn center_on_tool(&mut self) {
+        let (Some(tool), Some(map)) = (self.tool, &self.map) else {
+            return;
+        };
+        let view = self.scroll.bounds().size;
+        if !self.centering || !self.complete || view.width <= px(0.) {
+            return;
+        }
+        self.centering = false;
+        if let Some(focus) = map.focus(tool) {
+            let (rects, ..) = map.layout(METRICS);
+            let view = (f32::from(view.width), f32::from(view.height));
+            let (x, y) = map::offset_to_focus(&rects, &focus, view);
+            self.scroll.set_offset(point(px(x), px(y)));
+        }
+    }
+
+    fn render_empty(&self, cx: &mut Context<Self>) -> AnyElement {
+        let snapshot = self.state.read(cx).snapshot.clone();
+        let kubernetes_error =
+            snapshot
+                .as_ref()
+                .and_then(|snapshot| match snapshot.kubernetes.as_ref()? {
+                    Ok(kubernetes) => kubernetes.workloads.as_ref().err().cloned(),
+                    Err(error) => Some(error.clone()),
+                });
+        let (title, detail) = if snapshot.is_none() {
+            (
+                "Reading the project's tools…".to_string(),
+                "The map fills in as they answer.",
+            )
+        } else {
+            (
+                format!("Nothing to draw for {}", self.root.display()),
+                "The map reads the CI pipeline, the Dockerfile, Helm charts, Terraform, Ansible and the Kubernetes cluster.",
+            )
+        };
+        v_flex()
+            .flex_1()
+            .h_full()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .p_4()
+            .child(Label::new(title))
+            .child(
+                Label::new(detail)
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .when_some(kubernetes_error, |this, error| {
+                this.child(
+                    Label::new(format!("Kubernetes: {error}"))
+                        .size(LabelSize::Small)
+                        .color(Color::Error),
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_map(&self, map: &Map, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let (rects, width, height) = map.layout(METRICS);
         let elapsed = self.opened.elapsed().as_secs_f32();
@@ -486,6 +582,11 @@ impl MapModal {
             [one] => Some(*one),
             _ => None,
         });
+        let tool_focus = self.tool.and_then(|tool| map.focus(tool));
+        let faded = |index: usize| {
+            let outside = tool_focus.as_ref().is_some_and(|focus| !focus[index]);
+            if outside { 0.35 } else { 1. }
+        };
         let connected = |index: usize| {
             focus.is_some_and(|focus| {
                 focus == index
@@ -745,7 +846,7 @@ impl MapModal {
                         } else {
                             colors.surface_background
                         })
-                        .opacity(appear * if dimmed { 0.55 } else { 1. })
+                        .opacity(appear * faded(index) * if dimmed { 0.55 } else { 1. })
                         .child(header)
                         .into_any_element();
                 }
@@ -785,6 +886,7 @@ impl MapModal {
                     })
                     .opacity(
                         appear
+                            * faded(index)
                             * if dimmed {
                                 0.3
                             } else if node.status == Status::Remove {
@@ -1131,8 +1233,8 @@ impl MapModal {
                     cx,
                 ));
             }
-            Target::Release { name } => {
-                let history = format!("helm history {name}");
+            Target::Release { name, namespace } => {
+                let history = format!("helm history {name} --namespace {namespace}");
                 actions.push(Self::action_button(
                     "map-history",
                     "History",
@@ -1189,7 +1291,7 @@ impl MapModal {
                     .child(Label::new(format!("{add} worth adding")).color(Color::Accent))
                     .child(Label::new(format!("{remove} could be removed")).color(Color::Muted))
                     .child(
-                        Label::new("Click a card to see why and act on it. Shift-click selects several, to hand them to the agent at once.")
+                        Label::new("Click a card for its problems and actions. Shift-click selects several to send to the agent.")
                             .size(LabelSize::XSmall)
                             .color(Color::Muted),
                     )
@@ -1264,7 +1366,7 @@ impl MapModal {
                     }))
                     .child(Self::action_button(
                         "map-agent-many",
-                        "Hand them to the agent",
+                        "Send to the agent",
                         IconName::ZedAssistant,
                         move |this, window, cx| this.ask_agent(prompt.clone(), window, cx),
                         cx,
@@ -1287,6 +1389,7 @@ impl MapModal {
 
 impl Render for MapModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.center_on_tool();
         let viewport = window.viewport_size();
         let counts = self.full.as_ref().map(Map::counts);
         let (fix, suggest) = counts.map_or((0, 0), |(_, fix, add, remove)| (fix, add + remove));
@@ -1331,6 +1434,7 @@ impl Render for MapModal {
             this.apply_view(cx);
         }));
         let body = match &self.map {
+            Some(map) if map.nodes.is_empty() => self.render_empty(cx),
             Some(map) => self.render_map(map, window, cx),
             None => div().flex_1().into_any_element(),
         };
@@ -1377,6 +1481,17 @@ impl Render for MapModal {
                     .child(
                         h_flex()
                             .gap_1()
+                            .when(self.tool.is_some(), |row| {
+                                row.child(
+                                    Button::new("map-whole-chain", "Whole chain")
+                                        .label_size(LabelSize::Small)
+                                        .tooltip(Tooltip::text("Show every tool at full strength"))
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.tool = None;
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .child(problems_button)
                             .child(suggestions_button)
                             .child(

@@ -1672,6 +1672,12 @@
     },
   },
   {
+    "context": "AtelierPipeline",
+    "bindings": {
+      "cmd-0": "atelier_dashboard::ResetZoom",
+    },
+  },
+  {
     "context": "ImageViewer",
     "use_key_equivalents": true,
     "bindings": {

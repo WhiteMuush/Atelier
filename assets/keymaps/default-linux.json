@@ -1625,6 +1625,12 @@
     },
   },
   {
+    "context": "AtelierPipeline",
+    "bindings": {
+      "ctrl-0": "atelier_dashboard::ResetZoom",
+    },
+  },
+  {
     "context": "ImageViewer",
     "bindings": {
       "ctrl-=": "image_viewer::ZoomIn",

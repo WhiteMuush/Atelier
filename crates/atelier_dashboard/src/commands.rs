@@ -96,6 +96,13 @@ pub fn chart_info(chart_yaml: &str) -> Option<ChartInfo> {
     })
 }
 
+fn helm_release(context: Option<&str>, namespace: &str, mut args: Vec<String>) -> Vec<String> {
+    if !namespace.is_empty() {
+        args.extend(["--namespace".into(), namespace.into()]);
+    }
+    helm(context, args)
+}
+
 fn helm(context: Option<&str>, args: Vec<String>) -> Vec<String> {
     let mut all = args;
     if let Some(context) = context {
@@ -127,6 +134,7 @@ pub fn helm_deploy(
 
 pub fn helm_upgrade_version(
     context: Option<&str>,
+    namespace: &str,
     release: &str,
     chart: &str,
     version: &str,
@@ -140,22 +148,20 @@ pub fn helm_upgrade_version(
     if !version.is_empty() {
         args.extend(["--version".into(), version.into()]);
     }
-    helm(context, args)
+    helm_release(context, namespace, args)
 }
 
-pub fn helm_uninstall(context: Option<&str>, release: &str) -> Vec<String> {
-    helm(context, vec!["uninstall".into(), release.into()])
+pub fn helm_uninstall(context: Option<&str>, namespace: &str, release: &str) -> Vec<String> {
+    helm_release(context, namespace, vec!["uninstall".into(), release.into()])
 }
 
-pub fn helm_rollback(context: Option<&str>, release: &str) -> Vec<String> {
-    helm(context, vec!["rollback".into(), release.into()])
+pub fn helm_rollback(context: Option<&str>, namespace: &str, release: &str) -> Vec<String> {
+    helm_release(context, namespace, vec!["rollback".into(), release.into()])
 }
 
-pub fn helm_terminal(context: Option<&str>, args: &[&str]) -> String {
-    join(
-        "helm",
-        &helm(context, args.iter().map(|arg| arg.to_string()).collect()),
-    )
+pub fn helm_terminal(context: Option<&str>, namespace: &str, args: &[&str]) -> String {
+    let args = args.iter().map(|arg| arg.to_string()).collect();
+    join("helm", &helm_release(context, namespace, args))
 }
 
 pub fn helm_push(chart: &ChartInfo, registry: &str) -> String {
@@ -387,14 +393,27 @@ mod tests {
             "helm pull oci://harbor.example.com/charts/shop --untar --untardir vendor"
         );
         assert_eq!(
-            helm_upgrade_version(None, "shop", "oci://r/shop", "0.4.0"),
+            helm_upgrade_version(None, "web", "shop", "oci://r/shop", "0.4.0"),
             [
                 "upgrade",
                 "shop",
                 "oci://r/shop",
                 "--reuse-values",
                 "--version",
-                "0.4.0"
+                "0.4.0",
+                "--namespace",
+                "web"
+            ]
+        );
+        assert_eq!(
+            helm_uninstall(Some("vm"), "web", "shop"),
+            [
+                "uninstall",
+                "shop",
+                "--namespace",
+                "web",
+                "--kube-context",
+                "vm"
             ]
         );
     }

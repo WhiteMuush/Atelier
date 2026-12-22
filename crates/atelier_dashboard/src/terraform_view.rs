@@ -331,6 +331,7 @@ impl DashboardPanel {
         self.terraform.busy = Some("Validating…");
         cx.notify();
         self.terraform.task = Some(cx.spawn(async move |this, cx| {
+            let view_root = root.clone();
             let result = cx
                 .background_spawn(async move {
                     let validate = probes::run_output(
@@ -357,11 +358,12 @@ impl DashboardPanel {
                 })
                 .await;
             this.update(cx, |panel, cx| {
-                panel.terraform.busy = None;
+                let view = panel.views_of(&view_root).0;
+                view.busy = None;
                 match result {
                     Ok((diagnostics, unformatted)) => {
-                        panel.terraform.diagnostics = diagnostics;
-                        panel.terraform.unformatted = unformatted;
+                        view.diagnostics = diagnostics;
+                        view.unformatted = unformatted;
                     }
                     Err(error) => {
                         panel.action_error = Some(format!("{binary} validate: {error:#}").into())
@@ -382,6 +384,7 @@ impl DashboardPanel {
         self.terraform.plan = None;
         cx.notify();
         self.terraform.task = Some(cx.spawn(async move |this, cx| {
+            let view_root = root.clone();
             let result = cx
                 .background_spawn(async move {
                     let output = probes::run_output(
@@ -404,7 +407,7 @@ impl DashboardPanel {
                 })
                 .await;
             this.update(cx, |panel, cx| {
-                let view = &mut panel.terraform;
+                let view = panel.views_of(&view_root).0;
                 view.busy = None;
                 match result {
                     Ok(PlanOutcome::Planned(plan)) => {

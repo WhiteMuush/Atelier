@@ -1310,6 +1310,7 @@ dependencies = [
  "chrono",
  "db",
  "editor",
+ "fs",
  "futures 0.3.34",
  "gpui",
  "menu",

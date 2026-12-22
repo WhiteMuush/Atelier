@@ -515,6 +515,7 @@ impl DashboardPanel {
         self.ansible.busy = Some(format!("Running {title}…").into());
         cx.notify();
         self.ansible.task = Some(cx.spawn(async move |this, cx| {
+            let view_root = root.clone();
             let output = cx
                 .background_spawn(async move {
                     probes::run_output(&executor, &root, "ansible-playbook", &args, RUN_TIMEOUT)
@@ -522,8 +523,9 @@ impl DashboardPanel {
                 })
                 .await;
             this.update(cx, |panel, cx| {
-                panel.ansible.busy = None;
-                panel.ansible.run = Some(match output {
+                let view = panel.views_of(&view_root).1;
+                view.busy = None;
+                view.run = Some(match output {
                     Ok(output) => {
                         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
                         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -589,6 +591,7 @@ impl DashboardPanel {
         self.ansible.busy = Some("Linting…".into());
         cx.notify();
         self.ansible.task = Some(cx.spawn(async move |this, cx| {
+            let view_root = root.clone();
             let output = cx
                 .background_spawn(async move {
                     probes::run_output(
@@ -602,8 +605,9 @@ impl DashboardPanel {
                 })
                 .await;
             this.update(cx, |panel, cx| {
-                panel.ansible.busy = None;
-                panel.ansible.lint = Some(match output {
+                let view = panel.views_of(&view_root).1;
+                view.busy = None;
+                view.lint = Some(match output {
                     Ok(output) => Ok(ansible::parse_lint(&String::from_utf8_lossy(
                         &output.stdout,
                     ))),

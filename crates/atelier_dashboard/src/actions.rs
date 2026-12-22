@@ -645,94 +645,107 @@ impl DashboardPanel {
         let panel = cx.weak_entity();
         let context = self.kube_context(cx).map(|context| context.to_string());
         let name = release.name.clone();
-        PopoverMenu::new(SharedString::from(format!("helm-release-menu-{name}")))
-            .trigger_with_tooltip(
-                menu_button(format!("helm-release-trigger-{name}")),
-                Tooltip::text("Actions"),
-            )
-            .anchor(Anchor::TopRight)
-            .menu(move |window, cx| {
-                let panel = panel.clone();
-                let context = context.clone();
-                let name = name.clone();
-                Some(ContextMenu::build(window, cx, move |menu, _, _| {
-                    let ctx = context.as_deref();
-                    let mut menu = terminal_entry(
-                        menu,
-                        &panel,
-                        "History",
-                        commands::helm_terminal(ctx, &["history", &name]),
-                    );
-                    menu = terminal_entry(
-                        menu,
-                        &panel,
-                        "Show applied values",
-                        commands::helm_terminal(ctx, &["get", "values", &name]),
-                    );
-                    menu = menu.separator();
-                    let (upgrade_name, upgrade_context) = (name.clone(), context.clone());
-                    menu = panel_entry(
-                        menu,
-                        &panel,
-                        "Upgrade to another version…",
-                        move |panel, window, cx| {
-                            panel.open_upgrade_form(
-                                upgrade_name.clone(),
-                                upgrade_context.clone(),
-                                window,
-                                cx,
-                            )
-                        },
-                    );
-                    let (rollback_name, rollback_context) = (name.clone(), context.clone());
-                    menu = panel_entry(
-                        menu,
-                        &panel,
-                        "Roll back to the previous revision",
-                        move |panel, window, cx| {
-                            let args = commands::helm_rollback(
-                                rollback_context.as_deref(),
-                                &rollback_name,
-                            );
-                            let target = rollback_context.clone().unwrap_or_default();
-                            panel.confirm_then(
-                                &target,
-                                "Roll back this release?",
-                                format!("helm {}", args.join(" ")),
-                                move |panel, _, cx| {
-                                    panel.run_command("helm rollback", "helm", args, cx)
-                                },
-                                window,
-                                cx,
-                            );
-                        },
-                    );
-                    let (uninstall_name, uninstall_context) = (name.clone(), context.clone());
-                    panel_entry(menu, &panel, "Uninstall…", move |panel, window, cx| {
-                        let args =
-                            commands::helm_uninstall(uninstall_context.as_deref(), &uninstall_name);
-                        let command = format!("helm {}", args.join(" "));
-                        panel.open_form(
-                            "Uninstall this release",
-                            Vec::new(),
-                            move |_| command.clone(),
-                            Some(uninstall_name.clone()),
-                            "Uninstall",
-                            move |panel, _, _, cx| {
-                                panel.run_command("helm uninstall", "helm", args, cx)
+        let namespace = release.namespace.clone();
+        PopoverMenu::new(SharedString::from(format!(
+            "helm-release-menu-{namespace}-{name}"
+        )))
+        .trigger_with_tooltip(
+            menu_button(format!("helm-release-trigger-{namespace}-{name}")),
+            Tooltip::text("Actions"),
+        )
+        .anchor(Anchor::TopRight)
+        .menu(move |window, cx| {
+            let panel = panel.clone();
+            let context = context.clone();
+            let name = name.clone();
+            let namespace = namespace.clone();
+            Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                let ctx = context.as_deref();
+                let mut menu = terminal_entry(
+                    menu,
+                    &panel,
+                    "History",
+                    commands::helm_terminal(ctx, &namespace, &["history", &name]),
+                );
+                menu = terminal_entry(
+                    menu,
+                    &panel,
+                    "Show applied values",
+                    commands::helm_terminal(ctx, &namespace, &["get", "values", &name]),
+                );
+                menu = menu.separator();
+                let (upgrade_name, upgrade_context) = (name.clone(), context.clone());
+                let upgrade_namespace = namespace.clone();
+                menu = panel_entry(
+                    menu,
+                    &panel,
+                    "Upgrade to another version…",
+                    move |panel, window, cx| {
+                        panel.open_upgrade_form(
+                            upgrade_name.clone(),
+                            upgrade_namespace.clone(),
+                            upgrade_context.clone(),
+                            window,
+                            cx,
+                        )
+                    },
+                );
+                let (rollback_name, rollback_context) = (name.clone(), context.clone());
+                let rollback_namespace = namespace.clone();
+                menu = panel_entry(
+                    menu,
+                    &panel,
+                    "Roll back to the previous revision",
+                    move |panel, window, cx| {
+                        let args = commands::helm_rollback(
+                            rollback_context.as_deref(),
+                            &rollback_namespace,
+                            &rollback_name,
+                        );
+                        let target = rollback_context.clone().unwrap_or_default();
+                        panel.confirm_then(
+                            &target,
+                            "Roll back this release?",
+                            format!("helm {}", args.join(" ")),
+                            move |panel, _, cx| {
+                                panel.run_command("helm rollback", "helm", args, cx)
                             },
                             window,
                             cx,
                         );
-                    })
-                }))
-            })
-            .into_any_element()
+                    },
+                );
+                let (uninstall_name, uninstall_context) = (name.clone(), context.clone());
+                let uninstall_namespace = namespace.clone();
+                panel_entry(menu, &panel, "Uninstall…", move |panel, window, cx| {
+                    let args = commands::helm_uninstall(
+                        uninstall_context.as_deref(),
+                        &uninstall_namespace,
+                        &uninstall_name,
+                    );
+                    let command = format!("helm {}", args.join(" "));
+                    panel.open_form(
+                        "Uninstall this release",
+                        Vec::new(),
+                        move |_| command.clone(),
+                        Some(uninstall_name.clone()),
+                        "Uninstall",
+                        move |panel, _, _, cx| {
+                            panel.run_command("helm uninstall", "helm", args, cx)
+                        },
+                        window,
+                        cx,
+                    );
+                })
+            }))
+        })
+        .into_any_element()
     }
 
     fn open_upgrade_form(
         &mut self,
         release: String,
+        namespace: String,
         context: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -746,6 +759,7 @@ impl DashboardPanel {
                     "helm {}",
                     commands::helm_upgrade_version(
                         context.as_deref(),
+                        &namespace,
                         &release,
                         &values[0],
                         &values[1]

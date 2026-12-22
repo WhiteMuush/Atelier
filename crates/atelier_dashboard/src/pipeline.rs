@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::Tool;
 use serde_yaml::{Mapping, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +43,32 @@ pub struct Job {
     pub role: Role,
     pub file: PathBuf,
     pub line: Option<u32>,
+}
+
+impl Job {
+    /// The tool the job runs, when its name or image says so.
+    pub fn tool(&self) -> Option<Tool> {
+        let text = format!(
+            "{} {}",
+            self.name,
+            self.image.as_deref().unwrap_or_default()
+        );
+        let text = text.to_lowercase();
+        let has = |tools: &[&str]| {
+            text.split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|word| tools.contains(&word))
+        };
+        [
+            (Tool::Security, &["trivy"][..]),
+            (Tool::Terraform, &["terraform", "tofu", "opentofu"]),
+            (Tool::Ansible, &["ansible"]),
+            (Tool::Helm, &["helm"]),
+            (Tool::Kubernetes, &["kubectl", "kubernetes", "k8s"]),
+            (Tool::Docker, &["docker", "buildx", "dockerfile"]),
+        ]
+        .into_iter()
+        .find_map(|(tool, words)| has(words).then_some(tool))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -546,15 +573,13 @@ pub fn fix_prompt(pipeline: &Pipeline, checks: &[Check]) -> String {
         .map(|check| check.label)
         .collect();
     let mut prompt = format!(
-        "Make this {} pipeline professional and DevSecOps grade.\n\n\
+        "Review this {} pipeline and close its gaps.\n\n\
          First read the Atelier skill `{skill}` (and `docker-guide` or `helm-chart-builder` when \
          the pipeline builds images or deploys charts), then follow it.\n\n",
         pipeline.provider.label()
     );
     if missing.is_empty() {
-        prompt.push_str(
-            "Atelier's audit found nothing missing; review it against the skill anyway.\n",
-        );
+        prompt.push_str("Atelier's audit found nothing missing. Check it against the skill.\n");
     } else {
         prompt.push_str("Atelier's audit found these gaps:\n\n");
         for label in missing {
@@ -573,8 +598,7 @@ pub fn create_prompt(entries: &[String]) -> String {
     let provider =
         "GitLab CI (.gitlab-ci.yml) unless the repository is on GitHub, then GitHub Actions";
     format!(
-        "This project has no CI/CD pipeline. Write a professional, DevSecOps grade one with \
-         {provider}.\n\n\
+        "This project has no CI/CD pipeline. Write one with {provider}.\n\n\
          First read the matching Atelier skill (`gitlab-ci-guide` or `github-actions-expert`), \
          plus `docker-guide`, `helm-chart-builder` or `terraform-guide` if the project has a \
          Dockerfile, a chart or Terraform files. Project root entries: {}.\n\n\
@@ -590,6 +614,33 @@ pub fn create_prompt(entries: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_the_tool_of_a_job_only_when_it_is_written() {
+        let tool = |name: &str, image: Option<&str>| {
+            Job {
+                name: name.into(),
+                stage: "deploy".into(),
+                needs: Vec::new(),
+                image: image.map(String::from),
+                environment: None,
+                manual: false,
+                role: Role::Deploy,
+                file: PathBuf::new(),
+                line: None,
+            }
+            .tool()
+        };
+        assert_eq!(tool("deploy", Some("alpine/helm:3.16")), Some(Tool::Helm));
+        assert_eq!(tool("terraform-plan", None), Some(Tool::Terraform));
+        assert_eq!(
+            tool("scan", Some("aquasec/trivy:0.58")),
+            Some(Tool::Security)
+        );
+        assert_eq!(tool("build", Some("docker:27")), Some(Tool::Docker));
+        assert_eq!(tool("helmet-tests", None), None);
+        assert_eq!(tool("unit-tests", Some("node:22")), None);
+    }
 
     const GITLAB: &str = r#"
 stages: [lint, test, build, deploy]

@@ -855,6 +855,26 @@ pub struct ConversationView {
     _subscriptions: Vec<Subscription>,
 }
 
+const TURN_EXCERPT_CHARS: usize = 60;
+
+/// The first line of the last message the user sent: what the turn that just ended is about.
+fn turn_excerpt(thread: &AcpThread, cx: &App) -> Option<SharedString> {
+    let message = thread
+        .entries()
+        .iter()
+        .rev()
+        .find_map(|entry| match entry {
+            AgentThreadEntry::UserMessage(message) => Some(message),
+            _ => None,
+        })?;
+    excerpt(&message.content.to_markdown(cx)).map(SharedString::from)
+}
+
+fn excerpt(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    Some(util::truncate_and_trailoff(line, TURN_EXCERPT_CHARS))
+}
+
 impl ConversationView {
     fn agent_display_name(&self, connection: &dyn AgentConnection, cx: &App) -> SharedString {
         let id = self.agent.agent_id();
@@ -3623,8 +3643,8 @@ impl ConversationView {
         let root_work_dirs = root_thread.work_dirs().cloned();
         let root_title = self.title_override(cx).or_else(|| root_thread.title());
 
-        let title = root_title
-            .clone()
+        let title = turn_excerpt(root_thread, cx)
+            .or_else(|| root_title.clone().filter(|title| !title.trim().is_empty()))
             .unwrap_or_else(|| self.agent.agent_id().0);
 
         if settings.notify_when_agent_waiting != NotifyWhenAgentWaiting::Never {
@@ -5747,7 +5767,20 @@ pub(crate) mod tests {
 
         cx.run_until_parked();
 
-        assert!(!cx.delivered_system_notifications().is_empty());
+        let notifications = cx.delivered_system_notifications();
+        assert_eq!(notifications[0].title.as_ref(), "Hello");
+    }
+
+    #[test]
+    fn test_excerpt_is_one_short_line() {
+        assert_eq!(
+            excerpt("\n\n  Fix the login\nDetails").as_deref(),
+            Some("Fix the login")
+        );
+        assert_eq!(excerpt(" \n "), None);
+        let long = excerpt(&"é".repeat(80)).expect("text is kept");
+        assert_eq!(long.chars().count(), TURN_EXCERPT_CHARS + 1);
+        assert!(long.ends_with('…'));
     }
 
     #[gpui::test]
@@ -10753,9 +10786,7 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn test_notification_uses_renamed_title_when_agent_cannot_set_title(
-        cx: &mut TestAppContext,
-    ) {
+    async fn test_notification_describes_the_turn_not_the_thread_title(cx: &mut TestAppContext) {
         init_test(cx);
 
         let connection = StubAgentConnection::new().with_supports_set_title(false);
@@ -10780,7 +10811,7 @@ pub(crate) mod tests {
             .next()
             .expect("Expected a notification for the first turn");
         let first_notification_title = first_notification.title;
-        assert_eq!(first_notification_title.as_ref(), "Agent Title");
+        assert_eq!(first_notification_title.as_ref(), "Hello");
         conversation_view.update(cx, |view, cx| {
             view.dismiss_notifications(cx);
         });
@@ -10832,7 +10863,7 @@ pub(crate) mod tests {
             .next()
             .expect("Expected a notification for the second turn")
             .title;
-        assert_eq!(notification_title.as_ref(), "Renamed Title");
+        assert_eq!(notification_title.as_ref(), "Next");
     }
 
     #[gpui::test]
@@ -13981,6 +14012,30 @@ pub(crate) mod tests {
             cx.debug_bounds("MENU_ITEM-Copy This Agent Response")
                 .is_some()
         );
+    }
+
+    #[gpui::test]
+    async fn test_thinking_stays_collapsed_by_default(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentThoughtChunk(
+            acp_v1::ContentChunk::new("Weighing the options".into()),
+        )]);
+        let (conversation_view, cx) =
+            setup_full_size_conversation_and_send(connection, "Think first", cx).await;
+        let thread_view = active_thread(&conversation_view, cx);
+        thread_view.update(cx, |view, cx| {
+            view.entry_view_state.update(cx, |state, cx| {
+                let thought = (1, 0);
+                assert!(!state.auto_expand_streaming_thought(view.thread.read(cx), cx));
+                assert_eq!(state.thinking_block_state(thought, cx), (false, false));
+                state.toggle_thinking_block_expansion(thought, cx);
+                assert_eq!(state.thinking_block_state(thought, cx), (true, false));
+                state.toggle_thinking_block_expansion(thought, cx);
+                assert_eq!(state.thinking_block_state(thought, cx), (false, false));
+            });
+        });
     }
 
     #[gpui::test]

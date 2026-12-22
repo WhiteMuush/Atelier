@@ -10,6 +10,8 @@ pub struct ContextInput<'a> {
     pub tools: Vec<&'a str>,
     pub kube_context: Option<&'a str>,
     pub namespace: Option<&'a str>,
+    /// The project's own kubeconfig, which the agent's shell does not use by itself.
+    pub kubeconfig: Option<&'a str>,
     pub helm_chart: bool,
     pub ci: Option<&'a str>,
     /// Skills matching the project first, then the others. `None` when skills are turned off.
@@ -39,6 +41,13 @@ pub fn instructions(input: &ContextInput) -> String {
         let _ = writeln!(
             text,
             "- Kubernetes context: `{context}`, namespace shown in the panel: {namespace}"
+        );
+    }
+    if let Some(kubeconfig) = input.kubeconfig {
+        let _ = writeln!(
+            text,
+            "- This context lives in the project's kubeconfig: run kubectl and helm with \
+             KUBECONFIG={kubeconfig}"
         );
     }
     if input.helm_chart {
@@ -125,6 +134,7 @@ mod tests {
             tools: vec!["kubectl", "helm"],
             kube_context: Some("eks-prod"),
             namespace: Some("shop"),
+            kubeconfig: Some("/src/shop/.kube/vm.yaml"),
             helm_chart: true,
             ci: Some("GitLab CI"),
             skills: None,
@@ -134,6 +144,7 @@ mod tests {
         assert!(
             text.contains("Kubernetes context: `eks-prod`, namespace shown in the panel: shop")
         );
+        assert!(text.contains("KUBECONFIG=/src/shop/.kube/vm.yaml"));
         assert!(text.contains("The current Kubernetes context is production."));
         assert!(!text.contains("DevOps skills"));
     }
