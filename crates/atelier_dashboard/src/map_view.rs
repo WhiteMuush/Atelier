@@ -1291,7 +1291,7 @@ impl MapModal {
                     .child(Label::new(format!("{add} worth adding")).color(Color::Accent))
                     .child(Label::new(format!("{remove} could be removed")).color(Color::Muted))
                     .child(
-                        Label::new("Click a card to see why and act on it. Shift-click selects several, to hand them to the agent at once.")
+                        Label::new("Click a card for its problems and actions. Shift-click selects several to send to the agent.")
                             .size(LabelSize::XSmall)
                             .color(Color::Muted),
                     )
@@ -1366,7 +1366,7 @@ impl MapModal {
                     }))
                     .child(Self::action_button(
                         "map-agent-many",
-                        "Hand them to the agent",
+                        "Send to the agent",
                         IconName::ZedAssistant,
                         move |this, window, cx| this.ask_agent(prompt.clone(), window, cx),
                         cx,

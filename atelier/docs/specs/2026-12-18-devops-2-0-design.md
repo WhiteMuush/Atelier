@@ -1,4 +1,4 @@
-# Atelier DevOps 2.0 — real interaction with the resources
+# Atelier DevOps 2.0: real interaction with the resources
 
 Date: 2026-12-18
 Status: published as GitHub issues (one per tool + a pilot issue with the common rules)

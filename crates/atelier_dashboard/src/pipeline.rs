@@ -573,15 +573,13 @@ pub fn fix_prompt(pipeline: &Pipeline, checks: &[Check]) -> String {
         .map(|check| check.label)
         .collect();
     let mut prompt = format!(
-        "Make this {} pipeline professional and DevSecOps grade.\n\n\
+        "Review this {} pipeline and close its gaps.\n\n\
          First read the Atelier skill `{skill}` (and `docker-guide` or `helm-chart-builder` when \
          the pipeline builds images or deploys charts), then follow it.\n\n",
         pipeline.provider.label()
     );
     if missing.is_empty() {
-        prompt.push_str(
-            "Atelier's audit found nothing missing; review it against the skill anyway.\n",
-        );
+        prompt.push_str("Atelier's audit found nothing missing. Check it against the skill.\n");
     } else {
         prompt.push_str("Atelier's audit found these gaps:\n\n");
         for label in missing {
@@ -600,8 +598,7 @@ pub fn create_prompt(entries: &[String]) -> String {
     let provider =
         "GitLab CI (.gitlab-ci.yml) unless the repository is on GitHub, then GitHub Actions";
     format!(
-        "This project has no CI/CD pipeline. Write a professional, DevSecOps grade one with \
-         {provider}.\n\n\
+        "This project has no CI/CD pipeline. Write one with {provider}.\n\n\
          First read the matching Atelier skill (`gitlab-ci-guide` or `github-actions-expert`), \
          plus `docker-guide`, `helm-chart-builder` or `terraform-guide` if the project has a \
          Dockerfile, a chart or Terraform files. Project root entries: {}.\n\n\

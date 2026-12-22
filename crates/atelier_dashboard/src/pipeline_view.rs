@@ -1045,7 +1045,7 @@ impl Render for PipelineModal {
                 .child(Label::new("This project has no CI/CD pipeline yet."))
                 .child(
                     Label::new(
-                        "The agent can write a DevSecOps grade one, following Atelier's skills.",
+                        "The agent can write one with lint, tests, security scans and a manual production deploy.",
                     )
                     .color(Color::Muted),
                 )

@@ -550,7 +550,9 @@ impl DashboardPanel {
                     Button::new("ci-show-pipeline", "Pipeline")
                         .label_size(LabelSize::Small)
                         .start_icon(Icon::new(IconName::PlayFilled).size(IconSize::XSmall))
-                        .tooltip(Tooltip::text("Animated diagram of the whole CI/CD chain"))
+                        .tooltip(Tooltip::text(
+                            "Draw the jobs, their order and what the audit finds missing",
+                        ))
                         .on_click(|_, window, cx| {
                             window.dispatch_action(ShowPipeline.boxed_clone(), cx)
                         })
@@ -575,7 +577,7 @@ impl DashboardPanel {
         };
         if runs.is_empty() {
             return vec![message(
-                "Open Pipeline above for the diagram of the whole chain".into(),
+                "No GitHub run to list. Pipeline above draws the configured jobs.".into(),
             )];
         }
 
