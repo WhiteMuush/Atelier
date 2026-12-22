@@ -13984,6 +13984,30 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_thinking_stays_collapsed_by_default(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentThoughtChunk(
+            acp_v1::ContentChunk::new("Weighing the options".into()),
+        )]);
+        let (conversation_view, cx) =
+            setup_full_size_conversation_and_send(connection, "Think first", cx).await;
+        let thread_view = active_thread(&conversation_view, cx);
+        thread_view.update(cx, |view, cx| {
+            view.entry_view_state.update(cx, |state, cx| {
+                let thought = (1, 0);
+                assert!(!state.auto_expand_streaming_thought(view.thread.read(cx), cx));
+                assert_eq!(state.thinking_block_state(thought, cx), (false, false));
+                state.toggle_thinking_block_expansion(thought, cx);
+                assert_eq!(state.thinking_block_state(thought, cx), (true, false));
+                state.toggle_thinking_block_expansion(thought, cx);
+                assert_eq!(state.thinking_block_state(thought, cx), (false, false));
+            });
+        });
+    }
+
+    #[gpui::test]
     async fn test_thinking_preview_copies_selected_content(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
