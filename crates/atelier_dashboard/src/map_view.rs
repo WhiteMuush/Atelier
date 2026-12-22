@@ -15,7 +15,7 @@ use util::ResultExt as _;
 use workspace::{ModalView, OpenOptions, Workspace};
 
 use crate::{
-    DevOpsState, agent, ansible,
+    DevOpsState, agent, ansible, commands,
     map::{self, Input, Layer, Map, Node, Status, Target},
     motion,
     pan::Pan,
@@ -103,6 +103,19 @@ fn collect(root: &std::path::Path, snapshot: Option<&Snapshot>) -> Input {
                     .map(String::from)
             });
     }
+    input.charts = probes::chart_dirs(root, 4)
+        .into_iter()
+        .filter_map(|dir| {
+            let path = dir.join("Chart.yaml");
+            let text = std::fs::read_to_string(root.join(&path)).ok()?;
+            let info = commands::chart_info(&text)?;
+            Some(map::Chart {
+                name: info.name,
+                version: info.version,
+                path,
+            })
+        })
+        .collect();
     let Some(snapshot) = snapshot else {
         return input;
     };
@@ -159,12 +172,11 @@ fn collect(root: &std::path::Path, snapshot: Option<&Snapshot>) -> Input {
     {
         input.releases = releases
             .iter()
-            .map(|release| {
-                (
-                    release.name.clone(),
-                    release.status.clone(),
-                    release.chart.clone(),
-                )
+            .map(|release| map::Release {
+                name: release.name.clone(),
+                namespace: release.namespace.clone(),
+                status: release.status.clone(),
+                chart: release.chart.clone(),
             })
             .collect();
     }
@@ -319,6 +331,7 @@ impl MapModal {
             command: Some(command.clone()),
             command_label: command,
             cwd: Some(self.root.clone()),
+            env: probes::kubeconfig_env(&self.root).into_iter().collect(),
             use_new_terminal: true,
             allow_concurrent_runs: true,
             reveal: RevealStrategy::Always,
@@ -474,6 +487,49 @@ impl MapModal {
             node.detail,
             node.reasons.join("; ")
         )
+    }
+
+    fn render_empty(&self, cx: &mut Context<Self>) -> AnyElement {
+        let snapshot = self.state.read(cx).snapshot.clone();
+        let kubernetes_error =
+            snapshot
+                .as_ref()
+                .and_then(|snapshot| match snapshot.kubernetes.as_ref()? {
+                    Ok(kubernetes) => kubernetes.workloads.as_ref().err().cloned(),
+                    Err(error) => Some(error.clone()),
+                });
+        let (title, detail) = if snapshot.is_none() {
+            (
+                "Reading the project's tools…".to_string(),
+                "The map fills in as they answer.",
+            )
+        } else {
+            (
+                format!("Nothing to draw for {}", self.root.display()),
+                "The map reads the CI pipeline, the Dockerfile, Helm charts, Terraform, Ansible and the Kubernetes cluster.",
+            )
+        };
+        v_flex()
+            .flex_1()
+            .h_full()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .p_4()
+            .child(Label::new(title))
+            .child(
+                Label::new(detail)
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .when_some(kubernetes_error, |this, error| {
+                this.child(
+                    Label::new(format!("Kubernetes: {error}"))
+                        .size(LabelSize::Small)
+                        .color(Color::Error),
+                )
+            })
+            .into_any_element()
     }
 
     fn render_map(&self, map: &Map, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1131,8 +1187,8 @@ impl MapModal {
                     cx,
                 ));
             }
-            Target::Release { name } => {
-                let history = format!("helm history {name}");
+            Target::Release { name, namespace } => {
+                let history = format!("helm history {name} --namespace {namespace}");
                 actions.push(Self::action_button(
                     "map-history",
                     "History",
@@ -1331,6 +1387,7 @@ impl Render for MapModal {
             this.apply_view(cx);
         }));
         let body = match &self.map {
+            Some(map) if map.nodes.is_empty() => self.render_empty(cx),
             Some(map) => self.render_map(map, window, cx),
             None => div().flex_1().into_any_element(),
         };

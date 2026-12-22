@@ -13,7 +13,7 @@ use crate::{
     form::Field,
     kube::{self, LiveState, ManifestResource, PortForward},
     message, namespace_heading,
-    probes::Workload,
+    probes::{self, Workload},
     production, row,
 };
 
@@ -211,6 +211,7 @@ impl DashboardPanel {
         let task = cx.spawn(async move |this, cx| {
             let output = smol::process::Command::new("kubectl")
                 .args(&args)
+                .envs(probes::kubeconfig_env(&root))
                 .current_dir(&root)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

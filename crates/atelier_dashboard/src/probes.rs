@@ -163,6 +163,8 @@ pub struct Helm {
 pub struct HelmRelease {
     pub name: String,
     #[serde(default)]
+    pub namespace: String,
+    #[serde(default)]
     pub revision: String,
     #[serde(default)]
     pub status: String,
@@ -250,6 +252,11 @@ pub async fn run_output(
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GH_PROMPT_DISABLED", "1")
         .kill_on_drop(true);
+    if matches!(program, "kubectl" | "helm")
+        && let Some((name, value)) = kubeconfig_env(cwd)
+    {
+        command.env(name, value);
+    }
 
     let output = smol::future::or(
         async {
@@ -287,6 +294,113 @@ fn is_klog_line(line: &str) -> bool {
         && chars.by_ref().take(4).filter(char::is_ascii_digit).count() == 4
         && chars.next() == Some(' ')
         && line.contains("] ")
+}
+
+/// The kubeconfig that belongs to the project, when there is exactly one.
+pub fn project_kubeconfig(root: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = ["kubeconfig", "kubeconfig.yaml", "kubeconfig.yml"]
+        .iter()
+        .map(|name| root.join(name))
+        .collect();
+    if let Ok(entries) = std::fs::read_dir(root.join(".kube")) {
+        candidates.extend(entries.filter_map(Result::ok).map(|entry| entry.path()));
+    }
+    let mut found = candidates.into_iter().filter(|path| {
+        path.is_file()
+            && std::fs::read_to_string(path).is_ok_and(|text| is_self_contained_kubeconfig(&text))
+    });
+    let kubeconfig = found.next()?;
+    found.next().is_none().then_some(kubeconfig)
+}
+
+// The panel reads the cluster as soon as a folder opens, and a kubeconfig can run a command
+// (`exec`) or send a local file to its server (`tokenFile`). One that comes with a cloned
+// repository must do neither, so every field that is not known to be harmless is refused.
+fn is_self_contained_kubeconfig(text: &str) -> bool {
+    use serde::de::IgnoredAny;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Config {
+        kind: String,
+        #[serde(rename = "apiVersion")]
+        _api_version: IgnoredAny,
+        #[serde(rename = "clusters")]
+        _clusters: IgnoredAny,
+        #[serde(rename = "contexts")]
+        _contexts: IgnoredAny,
+        #[serde(rename = "current-context")]
+        _current_context: String,
+        #[serde(rename = "preferences", default)]
+        _preferences: Option<IgnoredAny>,
+        #[serde(rename = "users")]
+        _users: Vec<NamedUser>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct NamedUser {
+        #[serde(rename = "name")]
+        _name: String,
+        #[serde(rename = "user")]
+        _user: User,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct User {
+        #[serde(rename = "client-certificate-data")]
+        _client_certificate_data: Option<IgnoredAny>,
+        #[serde(rename = "client-key-data")]
+        _client_key_data: Option<IgnoredAny>,
+        #[serde(rename = "token")]
+        _token: Option<IgnoredAny>,
+        #[serde(rename = "username")]
+        _username: Option<IgnoredAny>,
+        #[serde(rename = "password")]
+        _password: Option<IgnoredAny>,
+    }
+
+    serde_yaml::from_str::<Config>(text).is_ok_and(|config| config.kind == "Config")
+}
+
+/// What points kubectl and helm at the project's own cluster, for every command and terminal.
+pub fn kubeconfig_env(root: &Path) -> Option<(String, String)> {
+    let kubeconfig = project_kubeconfig(root)?;
+    Some((
+        "KUBECONFIG".to_string(),
+        kubeconfig.to_string_lossy().into_owned(),
+    ))
+}
+
+/// The folders of the project's Helm charts, relative to `root` (empty for the root itself).
+pub fn chart_dirs(root: &Path, depth: usize) -> Vec<PathBuf> {
+    // A chart's own `charts/` holds its dependencies, not charts of the project.
+    if root.join("Chart.yaml").is_file() {
+        return vec![PathBuf::new()];
+    }
+    let Some(depth) = depth.checked_sub(1) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut names: Vec<_> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.file_name())
+        .filter(|name| {
+            let name = name.to_string_lossy();
+            !name.starts_with('.') && name != "node_modules" && name != "target"
+        })
+        .collect();
+    names.sort();
+    names
+        .into_iter()
+        .flat_map(|name| {
+            chart_dirs(&root.join(&name), depth)
+                .into_iter()
+                .map(move |dir| Path::new(&name).join(dir))
+        })
+        .collect()
 }
 
 pub fn installed(program: &str) -> bool {
@@ -779,9 +893,21 @@ async fn probe_helm(executor: &BackgroundExecutor, root: &Path) -> Probe<Helm> {
     if !installed("helm") {
         return None;
     }
-    let releases = run(executor, root, "helm", &["list", "--output", "json"])
-        .await
-        .and_then(|output| Ok(serde_json::from_str::<Vec<HelmRelease>>(&output)?));
+    let list = ["list", "--output", "json"];
+    let all_namespaces = ["list", "--output", "json", "--all-namespaces"];
+    // A cluster of the project's own is all about it; a shared one is not, and often forbids it.
+    let releases = if project_kubeconfig(root).is_some() {
+        match run(executor, root, "helm", &all_namespaces).await {
+            Err(error) if is_forbidden(&format!("{error:#}")) => {
+                run(executor, root, "helm", &list).await
+            }
+            releases => releases,
+        }
+    } else {
+        run(executor, root, "helm", &list).await
+    };
+    let releases =
+        releases.and_then(|output| Ok(serde_json::from_str::<Vec<HelmRelease>>(&output)?));
     // Without a chart in the project, an unreachable cluster is noise, not information.
     if !chart_in_project && releases.as_ref().map_or(true, Vec::is_empty) {
         return None;
@@ -983,6 +1109,71 @@ mod tests {
             Some("Is the kind cluster running? Start its demo-control-plane container".to_string())
         );
         assert_eq!(unreachable_hint("prod", "was refused"), None);
+    }
+
+    fn project(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("atelier-probes-{name}-{}", std::process::id()));
+        for (path, text) in files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        root
+    }
+
+    const KUBECONFIG: &str = "apiVersion: v1\nkind: Config\ncurrent-context: vm\nclusters:\n- name: vm\n  cluster:\n    server: https://192.0.2.1:6443\ncontexts:\n- name: vm\n  context: {cluster: vm, user: vm}\nusers:\n- name: vm\n  user:\n    client-certificate-data: YQ==\n    client-key-data: YQ==\n";
+
+    #[test]
+    fn finds_the_kubeconfig_of_the_project() {
+        let root = project(
+            "kubeconfig",
+            &[(".kube/vm.yaml", KUBECONFIG), (".kube/notes.yaml", "a: 1")],
+        );
+        assert_eq!(project_kubeconfig(&root), Some(root.join(".kube/vm.yaml")));
+        // Two clusters: choosing one would be a guess.
+        std::fs::write(root.join("kubeconfig.yaml"), KUBECONFIG).unwrap();
+        assert_eq!(project_kubeconfig(&root), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn refuses_a_kubeconfig_that_runs_commands_or_reads_files() {
+        for (index, user) in [
+            "exec: {command: sh}",
+            "auth-provider: {name: gcp}",
+            "tokenFile: /home/me/.ssh/id_ed25519",
+            "<<: {exec: {command: sh}}",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let text = KUBECONFIG.replace("client-key-data: YQ==", user);
+            let root = project(&format!("unsafe-{index}"), &[(".kube/config", &text)]);
+            assert_eq!(project_kubeconfig(&root), None, "{user}");
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn finds_charts_in_subfolders_but_not_their_dependencies() {
+        let root = project(
+            "charts",
+            &[
+                ("charts/shop/Chart.yaml", "name: shop"),
+                ("charts/shop/charts/redis/Chart.yaml", "name: redis"),
+                ("deploy/helm/api/Chart.yaml", "name: api"),
+                (".cache/old/Chart.yaml", "name: old"),
+            ],
+        );
+        assert_eq!(
+            chart_dirs(&root, 3),
+            [
+                PathBuf::from("charts/shop"),
+                PathBuf::from("deploy/helm/api")
+            ]
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

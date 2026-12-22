@@ -12,7 +12,7 @@ use workspace::Workspace;
 
 use crate::{
     agent_context::{self, ContextInput},
-    probes::Snapshot,
+    probes::{self, Snapshot},
     skills,
     state::DevOpsState,
 };
@@ -127,11 +127,15 @@ fn session_instructions(project: &Entity<Project>, cx: &App) -> Option<String> {
         .map(|dir| skills::rank(&skills::load(&dir), &entries));
     let project_path = root.display().to_string();
     let namespace = state.kubernetes_namespace.clone();
+    let kubeconfig = probes::project_kubeconfig(&root)
+        .filter(|_| kubernetes.is_some())
+        .map(|path| path.display().to_string());
     Some(agent_context::instructions(&ContextInput {
         project: Some(&project_path),
         tools,
         kube_context: kubernetes.map(|kubernetes| kubernetes.context.as_ref()),
         namespace: namespace.as_deref(),
+        kubeconfig: kubeconfig.as_deref(),
         helm_chart,
         ci,
         skills: ranked

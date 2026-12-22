@@ -291,13 +291,19 @@ impl DashboardPanel {
     }
 
     fn run_in_terminal(&mut self, command: String, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.state.read(cx).root(cx);
         let spawn = SpawnInTerminal {
             id: TaskId(format!("atelier-dashboard: {command}")),
             full_label: command.clone(),
             label: command.clone(),
             command: Some(command.clone()),
             command_label: command,
-            cwd: self.state.read(cx).root(cx),
+            env: root
+                .as_deref()
+                .and_then(probes::kubeconfig_env)
+                .into_iter()
+                .collect(),
+            cwd: root,
             use_new_terminal: true,
             allow_concurrent_runs: true,
             reveal: RevealStrategy::Always,
@@ -843,7 +849,7 @@ impl DashboardPanel {
                     };
                     let menu = self.render_release_menu(release, cx);
                     row(
-                        format!("helm-{name}"),
+                        format!("helm-{}-{name}", release.namespace),
                         Some(color),
                         name,
                         format!("{} · rev {}", release.chart, release.revision),
