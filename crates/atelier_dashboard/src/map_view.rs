@@ -264,6 +264,15 @@ impl MapModal {
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
+        // The state follows the active repository; this window stays on the one it opened for.
+        if self
+            .state
+            .read(cx)
+            .shown_root()
+            .is_some_and(|root| root != self.root)
+        {
+            return;
+        }
         let snapshot: Option<Arc<Snapshot>> = self.state.read(cx).snapshot.clone();
         if let Some(snapshot) = &snapshot {
             if let Some(Ok(docker)) = &snapshot.docker {

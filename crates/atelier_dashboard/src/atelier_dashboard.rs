@@ -28,6 +28,11 @@ mod state;
 mod terraform;
 mod terraform_view;
 
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
+
 use editor::Editor;
 use gpui::{
     Action, Anchor, AnyElement, App, AsyncWindowContext, ClickEvent, Context, Entity, EventEmitter,
@@ -105,9 +110,9 @@ pub fn init(cx: &mut App) {
         let Some(window) = window else {
             return;
         };
-        let workspace_handle = cx.weak_entity();
-        let state = cx.new(|cx| DevOpsState::new(workspace_handle.clone(), cx));
-        agent::register(&workspace.project().clone(), &state, cx);
+        let project = workspace.project().clone();
+        let state = cx.new(|cx| DevOpsState::new(project.clone(), cx));
+        agent::register(&project, &state, cx);
         agent::ask_about_skills(window, cx);
         let launcher = cx.new(|cx| Launcher::new(state.clone(), cx));
         let nav_bar = cx.new(|cx| NavBar::new(workspace, state, cx));
@@ -125,14 +130,7 @@ fn show_pipeline(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    // The workspace is being updated here: read its project directly, not through
-    // `DevOpsState::root`, which reads the workspace entity again and would panic.
-    let project = workspace.project().read(cx);
-    let Some(root) = project
-        .is_local()
-        .then(|| project.first_project_directory(cx))
-        .flatten()
-    else {
+    let Some(root) = devops_state(workspace, cx).and_then(|state| state.read(cx).root(cx)) else {
         return;
     };
     let handle = cx.weak_entity();
@@ -147,16 +145,10 @@ fn show_map(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    // As for the pipeline: read the project directly, the workspace is being updated.
-    let project = workspace.project().read(cx);
-    let Some(root) = project
-        .is_local()
-        .then(|| project.first_project_directory(cx))
-        .flatten()
-    else {
+    let Some(state) = devops_state(workspace, cx) else {
         return;
     };
-    let Some(state) = devops_state(workspace, cx) else {
+    let Some(root) = state.read(cx).root(cx) else {
         return;
     };
     let handle = cx.weak_entity();
@@ -214,6 +206,8 @@ fn is_panel_visible<T: Panel>(workspace: &Workspace, cx: &App) -> bool {
 pub struct DashboardPanel {
     workspace: WeakEntity<Workspace>,
     state: Entity<DevOpsState>,
+    /// The project `terraform`, `ansible` and `action_error` are about.
+    root: Option<PathBuf>,
     focus_handle: FocusHandle,
     position: DockPosition,
     pending_action: Option<SharedString>,
@@ -224,6 +218,7 @@ pub struct DashboardPanel {
     images_open: bool,
     terraform: terraform_view::TerraformView,
     ansible: ansible_view::AnsibleView,
+    parked_views: HashMap<PathBuf, (terraform_view::TerraformView, ansible_view::AnsibleView)>,
 }
 
 impl DashboardPanel {
@@ -236,9 +231,15 @@ impl DashboardPanel {
                 .ok_or_else(|| anyhow::anyhow!("the Atelier navigation bar is missing"))?;
             let workspace = cx.weak_entity();
             anyhow::Ok(cx.new(|cx| {
-                cx.observe(&state, |_, _, cx| cx.notify()).detach();
+                cx.observe(&state, |this: &mut Self, state, cx| {
+                    this.follow_project(state.read(cx).shown_root().map(Path::to_path_buf));
+                    cx.notify();
+                })
+                .detach();
+                let root = state.read(cx).shown_root().map(Path::to_path_buf);
                 Self {
                     workspace,
+                    root,
                     state,
                     focus_handle: cx.focus_handle(),
                     position: DockPosition::Right,
@@ -250,9 +251,45 @@ impl DashboardPanel {
                     images_open: false,
                     terraform: Default::default(),
                     ansible: Default::default(),
+                    parked_views: HashMap::new(),
                 }
             }))
         })?
+    }
+
+    /// Shows another project. The views of the previous one are kept, not dropped: dropping
+    /// them would kill the plan or the playbook that runs in them.
+    fn follow_project(&mut self, root: Option<PathBuf>) {
+        if self.root == root {
+            return;
+        }
+        let (terraform, ansible) = root
+            .as_ref()
+            .and_then(|root| self.parked_views.remove(root))
+            .unwrap_or_default();
+        let previous = (
+            std::mem::replace(&mut self.terraform, terraform),
+            std::mem::replace(&mut self.ansible, ansible),
+        );
+        if let Some(previous_root) = std::mem::replace(&mut self.root, root) {
+            self.parked_views.insert(previous_root, previous);
+        }
+        self.action_error = None;
+    }
+
+    /// The views of `root`, on display or not, for the commands that finish after a switch.
+    fn views_of(
+        &mut self,
+        root: &Path,
+    ) -> (
+        &mut terraform_view::TerraformView,
+        &mut ansible_view::AnsibleView,
+    ) {
+        if self.root.as_deref() == Some(root) {
+            return (&mut self.terraform, &mut self.ansible);
+        }
+        let (terraform, ansible) = self.parked_views.entry(root.to_path_buf()).or_default();
+        (terraform, ansible)
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -389,6 +426,7 @@ impl DashboardPanel {
     ) -> impl IntoElement {
         let refreshing = self.state.read(cx).refreshing;
         let title = tool.map_or("DevOps", Tool::label);
+        let project_name = self.state.read(cx).project_name(cx);
         let context = matches!(tool, Some(Tool::Kubernetes | Tool::Helm))
             .then(|| self.kube_context(cx))
             .flatten();
@@ -406,6 +444,21 @@ impl DashboardPanel {
                     .min_w_0()
                     .gap_2()
                     .child(Label::new(title).size(LabelSize::Small))
+                    .when_some(project_name, |this, name| {
+                        this.child(
+                            Button::new("atelier-project", name)
+                                .label_size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .truncate(true)
+                                .tooltip(Tooltip::text("Switch repository"))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(
+                                        zed_actions::git::SelectRepo.boxed_clone(),
+                                        cx,
+                                    )
+                                }),
+                        )
+                    })
                     .when_some(context, |this, context| {
                         let production = production::is_production(&context);
                         this.child(

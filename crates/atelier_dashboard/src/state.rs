@@ -1,11 +1,15 @@
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
-use gpui::{App, AppContext as _, Context, SharedString, Task, WeakEntity};
+use gpui::{App, AppContext as _, Context, Entity, SharedString, Subscription, Task};
+use project::{Project, git_store::GitStoreEvent};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use ui::{Color, IconName};
 use util::ResultExt as _;
-use workspace::Workspace;
 
 use crate::{
     probes::{self, Kubernetes, RunState, Snapshot},
@@ -234,9 +238,25 @@ pub fn effective_namespace(
         .find(|namespace| namespace == filter)
 }
 
+/// The folder the tools read: the active repository when it sits inside an opened folder.
+/// An opened folder that is only a part of its repository stays the project, as the user chose it.
+fn project_root(folders: &[PathBuf], repository: Option<&Path>) -> Option<PathBuf> {
+    if let Some(repository) = repository {
+        if folders.iter().any(|folder| repository.starts_with(folder)) {
+            return Some(repository.to_path_buf());
+        }
+        if let Some(folder) = folders.iter().find(|folder| folder.starts_with(repository)) {
+            return Some(folder.clone());
+        }
+    }
+    folders.first().cloned()
+}
+
 /// Shared by the navigation bar and the DevOps panel of one workspace.
 pub struct DevOpsState {
-    workspace: WeakEntity<Workspace>,
+    project: Entity<Project>,
+    /// The folder `snapshot` and `security` describe.
+    shown_root: Option<PathBuf>,
     pub snapshot: Option<Arc<Snapshot>>,
     pub refreshing: bool,
     pub active_tool: Tool,
@@ -248,12 +268,19 @@ pub struct DevOpsState {
     scan_task: Task<()>,
     refresh_task: Task<()>,
     _poll_task: Task<()>,
+    _git_subscription: Subscription,
 }
 
 impl DevOpsState {
-    pub fn new(workspace: WeakEntity<Workspace>, cx: &mut Context<Self>) -> Self {
-        // Spawned rather than run inline: this is created while the workspace is leased,
-        // and `refresh` reads the workspace.
+    pub fn new(project: Entity<Project>, cx: &mut Context<Self>) -> Self {
+        let git_store = project.read(cx).git_store().clone();
+        let git_subscription = cx.subscribe(&git_store, |this, _, event, cx| {
+            if matches!(event, GitStoreEvent::ActiveRepositoryChanged(_))
+                && this.root(cx) != this.shown_root
+            {
+                this.refresh(cx);
+            }
+        });
         let poll_task = cx.spawn(async move |this, cx| {
             loop {
                 if this.update(cx, |this, cx| this.refresh(cx)).is_err() {
@@ -263,7 +290,8 @@ impl DevOpsState {
             }
         });
         Self {
-            workspace,
+            project,
+            shown_root: None,
             snapshot: None,
             refreshing: false,
             active_tool: Tool::default(),
@@ -274,20 +302,35 @@ impl DevOpsState {
             scan_task: Task::ready(()),
             refresh_task: Task::ready(()),
             _poll_task: poll_task,
+            _git_subscription: git_subscription,
         }
     }
 
     pub fn root(&self, cx: &App) -> Option<PathBuf> {
-        let workspace = self.workspace.upgrade()?;
-        let project = workspace.read(cx).project().read(cx);
+        let project = self.project.read(cx);
         if !project.is_local() {
             return None;
         }
-        project.first_project_directory(cx)
+        let folders: Vec<PathBuf> = project
+            .visible_worktrees(cx)
+            .map(|worktree| worktree.read(cx))
+            .filter(|worktree| worktree.root_entry().is_some_and(|entry| entry.is_dir()))
+            .map(|worktree| worktree.abs_path().to_path_buf())
+            .collect();
+        let repository = project
+            .active_repository(cx)
+            .map(|repository| repository.read(cx).work_directory_abs_path.clone());
+        project_root(&folders, repository.as_deref())
     }
 
-    pub fn workspace(&self) -> &WeakEntity<Workspace> {
-        &self.workspace
+    /// The folder on display, which changes when another repository becomes active.
+    pub fn shown_root(&self) -> Option<&Path> {
+        self.shown_root.as_deref()
+    }
+
+    pub fn project_name(&self, cx: &App) -> Option<SharedString> {
+        let root = self.root(cx)?;
+        Some(root.file_name()?.to_string_lossy().into_owned().into())
     }
 
     pub fn summary(&self, tool: Tool) -> Option<ToolSummary> {
@@ -330,8 +373,18 @@ impl DevOpsState {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let Some(root) = self.root(cx) else {
+        let root = self.root(cx);
+        if root != self.shown_root {
+            self.shown_root = root.clone();
             self.snapshot = None;
+            self.kubernetes_namespace = None;
+            self.security = None;
+            self.scanning = false;
+            self.scan_task = Task::ready(());
+        }
+        let Some(root) = root else {
+            self.refreshing = false;
+            self.refresh_task = Task::ready(());
             cx.notify();
             return;
         };
@@ -355,6 +408,11 @@ impl DevOpsState {
 mod tests {
     use super::*;
     use crate::probes::{Workload, WorkloadKind};
+    use fs::FakeFs;
+    use gpui::TestAppContext;
+    use serde_json::json;
+    use settings::SettingsStore;
+    use util::path;
 
     fn finding(severity: Severity) -> Finding {
         Finding {
@@ -408,6 +466,74 @@ mod tests {
             status: String::new(),
             image: String::new(),
         }
+    }
+
+    #[test]
+    fn the_root_is_the_active_repository_of_the_opened_folder() {
+        let folders = [PathBuf::from("/work"), PathBuf::from("/mono/app")];
+        let root = |repository: Option<&str>| project_root(&folders, repository.map(Path::new));
+        assert_eq!(root(Some("/work/shop")), Some("/work/shop".into()));
+        assert_eq!(root(Some("/work")), Some("/work".into()));
+        assert_eq!(root(Some("/mono")), Some("/mono/app".into()));
+        assert_eq!(root(None), Some("/work".into()));
+        assert_eq!(project_root(&[], None), None);
+    }
+
+    #[gpui::test]
+    async fn follows_the_active_repository(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/work"),
+            json!({
+                "api": { ".git": {}, "a.txt": "" },
+                "shop": { ".git": {}, "b.txt": "" },
+            }),
+        )
+        .await;
+        let project = Project::test(fs, [path!("/work").as_ref()], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+        let activate = |name: &str, cx: &mut TestAppContext| {
+            let path = Path::new(path!("/work")).join(name);
+            let repository = project.read_with(cx, |project, cx| {
+                project
+                    .repositories(cx)
+                    .values()
+                    .find(|repository| {
+                        repository.read(cx).work_directory_abs_path.as_ref() == path.as_path()
+                    })
+                    .cloned()
+                    .expect("the repository is detected")
+            });
+            repository.update(cx, |repository, cx| repository.set_as_active_repository(cx));
+            path
+        };
+
+        let api = activate("api", cx);
+        let state = cx.new(|cx| DevOpsState::new(project.clone(), cx));
+        state.update(cx, |state, cx| {
+            state.refresh(cx);
+            state.security = Some(Ok(vec![finding(Severity::High)]));
+            state.scanning = true;
+        });
+        state.read_with(cx, |state, _| {
+            assert_eq!(state.shown_root(), Some(api.as_path()))
+        });
+
+        let shop = activate("shop", cx);
+        state.read_with(cx, |state, cx| {
+            assert_eq!(state.root(cx), Some(shop.clone()));
+            assert_eq!(state.shown_root(), Some(shop.as_path()));
+            assert_eq!(state.project_name(cx), Some("shop".into()));
+            assert!(state.security.is_none());
+            assert!(!state.scanning);
+        });
     }
 
     #[test]
