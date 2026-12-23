@@ -133,6 +133,15 @@ impl Launcher {
                 active: false,
                 action: Box::new(zed_actions::assistant::ToggleFocus),
             });
+            items.push(Item {
+                id: "agent-sessions".into(),
+                icon: Icon::new(IconName::Thread),
+                label: "Sessions".into(),
+                health: None,
+                count: None,
+                active: false,
+                action: Box::new(crate::ShowAgentSessions),
+            });
         }
         if self.can_update {
             items.push(Item {

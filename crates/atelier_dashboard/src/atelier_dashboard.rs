@@ -1,6 +1,8 @@
 mod actions;
 mod agent;
 mod agent_context;
+mod agent_map;
+mod agent_map_view;
 mod ansible;
 mod ansible_view;
 mod ci;
@@ -72,6 +74,8 @@ actions!(
         ShowPipeline,
         /// Shows the map of the project's whole DevOps chain, with what to fix, add or remove.
         ShowMap,
+        /// Shows every AI agent session, such as Claude or Codex, what it is doing, and opens one.
+        ShowAgentSessions,
         /// Shows the pipeline diagram at its normal size again.
         ResetZoom,
         /// Runs atelier-update in a terminal: it installs the latest release of Atelier.
@@ -114,6 +118,12 @@ pub fn init(cx: &mut App) {
         workspace.register_action(open_tool);
         workspace.register_action(show_pipeline);
         workspace.register_action(update_atelier);
+        workspace.register_action(|workspace, _: &ShowAgentSessions, window, cx| {
+            let handle = cx.weak_entity();
+            workspace.toggle_modal(window, cx, |_, cx| {
+                agent_map_view::AgentMapModal::new(handle, cx)
+            });
+        });
         workspace.register_action(|workspace, _: &ShowMap, window, cx| {
             show_map(workspace, None, window, cx)
         });

@@ -13,6 +13,7 @@ path = "src/atelier_dashboard.rs"
 doctest = false
 
 [dependencies]
+acp_thread.workspace = true
 agent_servers.workspace = true
 agent_ui.workspace = true
 db.workspace = true
