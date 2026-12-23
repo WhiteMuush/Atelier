@@ -119,18 +119,8 @@ fn collect(root: &Path, snapshot: Option<&Snapshot>) -> Input {
         let checks = pipeline::audit(&pipeline);
         input.pipeline = Some((pipeline, checks));
     }
-    if root.join("Chart.yaml").is_file() {
-        input.chart_image = read("values.yaml")
-            .and_then(|values| serde_yaml::from_str::<serde_yaml::Value>(&values).ok())
-            .and_then(|values| {
-                values
-                    .get("image")?
-                    .get("repository")?
-                    .as_str()
-                    .map(String::from)
-            });
-    }
-    input.charts = probes::chart_dirs(root, 4)
+    input.chart_images = probes::chart_images(root);
+    input.charts = probes::chart_dirs(root, probes::CHART_DEPTH)
         .into_iter()
         .filter_map(|dir| {
             let path = dir.join("Chart.yaml");

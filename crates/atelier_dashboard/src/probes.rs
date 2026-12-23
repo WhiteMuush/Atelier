@@ -161,7 +161,8 @@ pub struct Ansible {
 }
 
 pub struct Helm {
-    pub chart_in_project: bool,
+    /// The folders of the project's charts, relative to it.
+    pub charts: Vec<PathBuf>,
     pub releases: Result<Vec<HelmRelease>, SharedString>,
 }
 
@@ -375,6 +376,22 @@ pub fn kubeconfig_env(root: &Path) -> Option<(String, String)> {
         "KUBECONFIG".to_string(),
         kubeconfig.to_string_lossy().into_owned(),
     ))
+}
+
+/// How deep the charts of a project are searched.
+pub const CHART_DEPTH: usize = 4;
+
+/// The image repositories that the project's charts deploy, from their `values.yaml`.
+pub fn chart_images(root: &Path) -> Vec<String> {
+    chart_dirs(root, CHART_DEPTH)
+        .into_iter()
+        .filter_map(|dir| {
+            let text = std::fs::read_to_string(root.join(dir).join("values.yaml")).ok()?;
+            let values = serde_yaml::from_str::<serde_yaml::Value>(&text).ok()?;
+            let repository = values.get("image")?.get("repository")?.as_str()?;
+            (!repository.is_empty()).then(|| repository.to_string())
+        })
+        .collect()
 }
 
 /// The folders of the project's Helm charts, relative to `root` (empty for the root itself).
@@ -902,33 +919,36 @@ async fn probe_ansible(executor: &BackgroundExecutor, root: &Path) -> Probe<Ansi
 }
 
 async fn probe_helm(executor: &BackgroundExecutor, root: &Path) -> Probe<Helm> {
-    let chart_in_project = root.join("Chart.yaml").is_file();
     if !installed("helm") {
         return None;
     }
-    let list = ["list", "--output", "json"];
+    let charts = chart_dirs(root, CHART_DEPTH);
+    // Releases live in the namespace they were installed in, rarely the one of the context.
     let all_namespaces = ["list", "--output", "json", "--all-namespaces"];
-    // A cluster of the project's own is all about it; a shared one is not, and often forbids it.
-    let releases = if project_kubeconfig(root).is_some() {
-        match run(executor, root, "helm", &all_namespaces).await {
-            Err(error) if is_forbidden(&format!("{error:#}")) => {
-                run(executor, root, "helm", &list).await
-            }
-            releases => releases,
+    let output = match run(executor, root, "helm", &all_namespaces).await {
+        Err(error) if is_forbidden(&format!("{error:#}")) => {
+            run(executor, root, "helm", &["list", "--output", "json"]).await
         }
-    } else {
-        run(executor, root, "helm", &list).await
+        output => output,
     };
-    let releases =
-        releases.and_then(|output| Ok(serde_json::from_str::<Vec<HelmRelease>>(&output)?));
+    let releases = output.and_then(|output| Ok(serde_json::from_str::<Vec<HelmRelease>>(&output)?));
     // Without a chart in the project, an unreachable cluster is noise, not information.
-    if !chart_in_project && releases.as_ref().map_or(true, Vec::is_empty) {
+    if charts.is_empty() && releases.as_ref().map_or(true, Vec::is_empty) {
         return None;
     }
     Some(Ok(Helm {
-        chart_in_project,
-        releases: releases.map_err(to_shared),
+        charts,
+        releases: releases.map_err(|error| helm_error(&format!("{error:#}")).into()),
     }))
+}
+
+/// Without a current context, helm tries a cluster on this computer that nobody started.
+fn helm_error(message: &str) -> String {
+    if message.contains("://localhost:8080") {
+        "No Kubernetes context is selected. Choose one: kubectl config use-context NAME".into()
+    } else {
+        message.into()
+    }
 }
 
 async fn probe_ci(executor: &BackgroundExecutor, root: &Path) -> Probe<Vec<CiRun>> {
@@ -1188,6 +1208,30 @@ mod tests {
             ]
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reads_the_images_of_charts_in_subfolders() {
+        let root = project(
+            "chart-images",
+            &[
+                ("chart/Chart.yaml", "name: shop"),
+                ("chart/values.yaml", "image:\n  repository: acme/shop\n"),
+                ("deploy/api/Chart.yaml", "name: api"),
+                ("deploy/api/values.yaml", "image:\n  repository: \"\"\n"),
+            ],
+        );
+        assert_eq!(chart_images(&root), ["acme/shop"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn says_when_no_context_is_selected() {
+        let unreachable = "Error: kubernetes cluster unreachable: Get \"http://localhost:8080/version\": dial tcp [::1]:8080: connect: connection refused";
+        assert!(helm_error(unreachable).starts_with("No Kubernetes context"));
+        let other =
+            "Error: Kubernetes cluster unreachable: Get \"https://127.0.0.1:44259/version\"";
+        assert_eq!(helm_error(other), other);
     }
 
     #[test]

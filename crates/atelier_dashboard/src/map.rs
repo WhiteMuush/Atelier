@@ -212,8 +212,8 @@ pub struct Input {
     pub workloads: Vec<Workload>,
     pub releases: Vec<Release>,
     pub charts: Vec<Chart>,
-    /// The image repository of the chart in the project, from `values.yaml`.
-    pub chart_image: Option<String>,
+    /// The image repositories of the charts in the project, from their `values.yaml`.
+    pub chart_images: Vec<String>,
 }
 
 #[derive(Default, Debug)]
@@ -933,9 +933,9 @@ pub fn build(input: Input) -> Map {
         let image = image.to_lowercase();
         let own = !input.root_name.is_empty() && image.contains(&input.root_name.to_lowercase());
         let chart = input
-            .chart_image
-            .as_ref()
-            .is_some_and(|repository| image.contains(&repository.to_lowercase()));
+            .chart_images
+            .iter()
+            .any(|repository| image.contains(&repository.to_lowercase()));
         own || chart
     };
     let mut runtime_images = Vec::new();
@@ -1063,7 +1063,7 @@ pub fn build(input: Input) -> Map {
             }
         }
         if let Some(image_node) = project_image
-            && input.chart_image.is_some()
+            && !input.chart_images.is_empty()
         {
             map.link(image_node, index);
         }
@@ -1202,7 +1202,7 @@ mod tests {
             }],
             releases: vec![release("shop", "shop-0.1.0", "failed")],
             charts: Vec::new(),
-            chart_image: None,
+            chart_images: Vec::new(),
         }
     }
 

@@ -22,8 +22,8 @@ struct Project {
     name: String,
     /// `owner/repository` of the git remote.
     slug: Option<String>,
-    /// The image repository of its chart.
-    chart_image: Option<String>,
+    /// The image repositories of its charts.
+    chart_images: Vec<String>,
     charts: Vec<String>,
     manifests: Vec<Manifest>,
     pipeline: String,
@@ -47,17 +47,11 @@ impl Project {
                 .map(|name| name.to_string_lossy().to_lowercase())
                 .unwrap_or_default(),
             slug: git_config(root).and_then(|config| remote_slug(&config)),
-            chart_image: root
-                .join("Chart.yaml")
-                .is_file()
-                .then(|| read(root.join("values.yaml")))
-                .flatten()
-                .and_then(|values| serde_yaml::from_str::<serde_yaml::Value>(&values).ok())
-                .and_then(|values| {
-                    let repository = values.get("image")?.get("repository")?.as_str()?;
-                    Some(image_repository(repository))
-                }),
-            charts: probes::chart_dirs(root, MANIFEST_DEPTH)
+            chart_images: probes::chart_images(root)
+                .iter()
+                .map(|repository| image_repository(repository))
+                .collect(),
+            charts: probes::chart_dirs(root, probes::CHART_DEPTH)
                 .into_iter()
                 .filter_map(|dir| {
                     let text = read(root.join(dir).join("Chart.yaml"))?;
@@ -74,7 +68,7 @@ impl Project {
 
     fn owns_image(&self, image: &str) -> bool {
         let repository = image_repository(image);
-        if self.chart_image.as_ref() == Some(&repository) {
+        if self.chart_images.contains(&repository) {
             return true;
         }
         let path = without_registry(&repository);
