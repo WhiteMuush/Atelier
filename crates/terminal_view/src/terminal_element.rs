@@ -1056,6 +1056,13 @@ impl TerminalElement {
             self.interactivity.on_scroll({
                 let terminal_view = self.terminal_view.downgrade();
                 move |e, window, cx| {
+                    if e.modifiers.secondary(cx)
+                        && editor::EditorSettings::get_global(cx).mouse_wheel_zoom
+                    {
+                        theme_settings::adjust_buffer_font_size_for_scroll(e.delta, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                     terminal_view
                         .update(cx, |terminal_view, cx| {
                             if matches!(terminal_view.mode, TerminalMode::Standalone)
