@@ -1,6 +1,6 @@
 //! Shell commands and agent prompts built from the panel's state. Pure, so they are unit tested.
 
-use std::fmt::Write as _;
+use std::{fmt::Write as _, path::Path};
 
 use crate::probes::{Workload, kubectl_args, shell_quote};
 use crate::security::{Finding, Kind, Severity};
@@ -111,9 +111,19 @@ fn helm(context: Option<&str>, args: Vec<String>) -> Vec<String> {
     all
 }
 
+/// A chart folder of the project as helm takes it: `./` keeps it from being read as `repository/chart`.
+pub fn chart_path(dir: &Path) -> String {
+    if dir.as_os_str().is_empty() {
+        ".".to_string()
+    } else {
+        shell_quote(&format!("./{}", dir.display()))
+    }
+}
+
 pub fn helm_deploy(
     context: Option<&str>,
     release: &str,
+    chart: &str,
     namespace: &str,
     values: &str,
 ) -> Vec<String> {
@@ -121,7 +131,7 @@ pub fn helm_deploy(
         "upgrade".into(),
         "--install".into(),
         release.into(),
-        ".".into(),
+        chart.into(),
         "--namespace".into(),
         namespace.into(),
         "--create-namespace".into(),
@@ -164,7 +174,7 @@ pub fn helm_terminal(context: Option<&str>, namespace: &str, args: &[&str]) -> S
     join("helm", &helm_release(context, namespace, args))
 }
 
-pub fn helm_push(chart: &ChartInfo, registry: &str) -> String {
+pub fn helm_push(chart: &ChartInfo, path: &str, registry: &str) -> String {
     let registry = registry.trim_end_matches('/');
     let registry = if registry.starts_with("oci://") {
         registry.to_string()
@@ -173,7 +183,7 @@ pub fn helm_push(chart: &ChartInfo, registry: &str) -> String {
     };
     let package = format!("{}-{}.tgz", chart.name, chart.version);
     format!(
-        "helm package . && helm push {} {}",
+        "helm package {path} && helm push {} {}",
         shell_quote(&package),
         shell_quote(&registry)
     )
@@ -363,14 +373,21 @@ mod tests {
     }
 
     #[test]
+    fn names_the_folder_of_a_chart() {
+        assert_eq!(chart_path(Path::new("")), ".");
+        assert_eq!(chart_path(Path::new("deploy/shop")), "./deploy/shop");
+        assert_eq!(chart_path(Path::new("my chart")), "'./my chart'");
+    }
+
+    #[test]
     fn builds_helm_commands() {
         assert_eq!(
-            helm_deploy(Some("prod"), "shop", "web", "values-prod.yaml"),
+            helm_deploy(Some("prod"), "shop", "./chart", "web", "values-prod.yaml"),
             [
                 "upgrade",
                 "--install",
                 "shop",
-                ".",
+                "./chart",
                 "--namespace",
                 "web",
                 "--create-namespace",
@@ -386,8 +403,8 @@ mod tests {
             has_dependencies: false,
         };
         assert_eq!(
-            helm_push(&chart, "harbor.example.com/charts/"),
-            "helm package . && helm push shop-0.3.1.tgz oci://harbor.example.com/charts"
+            helm_push(&chart, "./chart", "harbor.example.com/charts/"),
+            "helm package ./chart && helm push shop-0.3.1.tgz oci://harbor.example.com/charts"
         );
         assert_eq!(
             helm_pull("oci://harbor.example.com/charts/shop", "vendor"),

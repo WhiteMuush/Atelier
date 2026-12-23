@@ -958,12 +958,12 @@ impl DashboardPanel {
             Some(Ok(helm)) => helm,
         };
 
-        let header_actions = vec![self.render_chart_menu(helm.chart_in_project, cx)];
+        let header_actions = vec![self.render_chart_menu(helm.charts.clone(), cx)];
 
         let rows = match &helm.releases {
             Err(error) => vec![message(error.clone())],
             Ok(releases) if releases.is_empty() => {
-                vec![message("No releases in this namespace".into())]
+                vec![message("No releases found in the cluster".into())]
             }
             Ok(releases) => releases
                 .iter()
@@ -979,7 +979,10 @@ impl DashboardPanel {
                         format!("helm-{}-{name}", release.namespace),
                         Some(color),
                         name,
-                        format!("{} · rev {}", release.chart, release.revision),
+                        format!(
+                            "{} · {} · rev {}",
+                            release.namespace, release.chart, release.revision
+                        ),
                     )
                     .end_slot(menu)
                     .into_any_element()
