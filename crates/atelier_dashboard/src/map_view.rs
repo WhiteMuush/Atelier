@@ -1,8 +1,13 @@
 //! The Map window: the project's whole DevOps chain drawn as cards and links, with what is
 //! wrong, what is missing and what could go, and the actions of each card one click away.
 
-use std::{path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
 
+use db::kvp::KeyValueStore;
 use editor::Editor;
 use gpui::{
     Bounds, ClickEvent, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
@@ -55,7 +60,7 @@ pub struct MapModal {
     hovered: Option<usize>,
     problems: bool,
     suggestions: bool,
-    /// Also show what belongs to other projects.
+    /// Also show what belongs to other projects. Remembered for each project.
     outside: bool,
     /// How many resources belong to other projects.
     outside_count: usize,
@@ -92,7 +97,7 @@ impl Focusable for MapModal {
 }
 
 /// Everything the map is built from, read off the snapshot and the project's files.
-fn collect(root: &std::path::Path, snapshot: Option<&Snapshot>) -> Input {
+fn collect(root: &Path, snapshot: Option<&Snapshot>) -> Input {
     let read = |name: &str| std::fs::read_to_string(root.join(name)).ok();
     let mut input = Input {
         root_name: root
@@ -244,6 +249,18 @@ fn status_label(status: Status) -> &'static str {
     }
 }
 
+fn outside_key(root: &Path) -> String {
+    format!("atelier:map-outside:{}", root.display())
+}
+
+fn shows_outside(root: &Path, cx: &App) -> bool {
+    KeyValueStore::global(cx)
+        .read_kvp(&outside_key(root))
+        .log_err()
+        .flatten()
+        .is_some_and(|value| value == "1")
+}
+
 impl MapModal {
     pub fn new(
         workspace: WeakEntity<Workspace>,
@@ -253,6 +270,7 @@ impl MapModal {
         cx: &mut Context<Self>,
     ) -> Self {
         let observe = cx.observe(&state, |this, _, cx| this.rebuild(cx));
+        let outside = shows_outside(&root, cx);
         let mut this = Self {
             workspace,
             state,
@@ -268,7 +286,7 @@ impl MapModal {
             problems: false,
             // The security cards are mostly the missing ones.
             suggestions: tool == Some(Tool::Security),
-            outside: false,
+            outside,
             outside_count: 0,
             undeployed: false,
             linked: Vec::new(),
@@ -341,6 +359,18 @@ impl MapModal {
             })
             .log_err();
         });
+    }
+
+    fn toggle_outside(&mut self, cx: &mut Context<Self>) {
+        self.outside = !self.outside;
+        let key = outside_key(&self.root);
+        let value = if self.outside { "1" } else { "0" };
+        let kvp = KeyValueStore::global(cx);
+        db::write_and_log(
+            cx,
+            move || async move { kvp.write_kvp(key, value.into()).await },
+        );
+        self.rebuild(cx);
     }
 
     fn link_project(&mut self, cx: &mut Context<Self>) {
@@ -1522,8 +1552,7 @@ impl Render for MapModal {
             "Show what runs here without a link to this project",
         ))
         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-            this.outside = !this.outside;
-            this.rebuild(cx);
+            this.toggle_outside(cx);
         }));
         let linked_buttons: Vec<_> = self
             .linked
@@ -1650,5 +1679,43 @@ impl Render for MapModal {
                     .child(body)
                     .child(self.render_side(cx)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fs::FakeFs;
+    use gpui::TestAppContext;
+    use project::Project;
+    use settings::SettingsStore;
+
+    #[gpui::test]
+    async fn remembers_for_each_project_that_the_others_are_shown(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let state = cx.new(|cx| DevOpsState::new(project, cx));
+        let open = |root: &str, cx: &mut TestAppContext| {
+            let root = PathBuf::from(root);
+            cx.new(|cx| MapModal::new(WeakEntity::new_invalid(), state.clone(), root, None, cx))
+        };
+        let shown =
+            |map: &Entity<MapModal>, cx: &TestAppContext| map.read_with(cx, |map, _| map.outside);
+
+        let map = open("/map-test/shop", cx);
+        assert!(!shown(&map, cx));
+        map.update(cx, |map, cx| map.toggle_outside(cx));
+        cx.run_until_parked();
+        drop(map);
+
+        let map = open("/map-test/shop", cx);
+        assert!(shown(&map, cx));
+        assert!(!shown(&open("/map-test/api", cx), cx));
+        map.update(cx, |map, cx| map.toggle_outside(cx));
+        cx.run_until_parked();
+        assert!(!shown(&open("/map-test/shop", cx), cx));
     }
 }
