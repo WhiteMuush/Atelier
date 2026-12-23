@@ -16,7 +16,7 @@
 
 </div>
 
-[Latest release](https://github.com/WhiteMuush/Atelier/releases/latest) - [Build from source](#build-from-source-linux)
+[Latest release](https://github.com/WhiteMuush/Atelier/releases/latest) - [Install](#install-linux-x86_64) - [Update](#update)
 
 A DevOps engineer keeps a dozen windows open: the editor, a terminal per
 cluster, the CI page, the cloud console, a Terraform plan scrolling somewhere.
@@ -93,37 +93,64 @@ machine.
 - The tools' own machine-readable output (`terraform -json`,
   `ansible-inventory --list`, `kubectl`, `gh`, `glab`) parsed by tested pure
   functions
-- Built in a [distrobox](https://distrobox.it) container, driven by `just`
+- Releases built and published by [GitHub Actions](.github/workflows/atelier_release.yml);
+  local builds run in a [distrobox](https://distrobox.it) container, driven by `just`
 
 ## Getting started
 
-### Prebuilt release (Linux x86_64)
+### Install (Linux x86_64)
 
-Download the latest release into `~/.local/atelier.app` (needs `curl` and `zstd`):
+Nothing to compile: GitHub builds every release. This command needs `curl` and
+`zstd`, no root access, and also works to repair or update an installation:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/WhiteMuush/Atelier/main/atelier/bin/atelier-update | bash
+```
+
+It installs the latest release in `~/.local/atelier.app`, adds the `atelier`
+and `atelier-update` commands to `~/.local/bin`, and the entry in the app menu.
+
+Works on distributions with glibc 2.35 or newer: Ubuntu 22.04, Debian 12,
+Fedora 36 and later.
+
+### Update
+
+```bash
+atelier-update
+```
+
+Or click **Update** in the launcher (`Ctrl+Alt+O`). Then close Atelier and
+open it again.
+
+| Command                     | What it does                                                 |
+| --------------------------- | ------------------------------------------------------------ |
+| `atelier-update`            | Downloads the latest release, verifies it and installs it    |
+| `atelier-update --check`    | Only says which version is installed and which one is available |
+| `atelier-update --rollback` | Returns to the version active before the last update         |
+
+- The download is checked against its SHA-256, and the new version must start
+  before it replaces the current one.
+- The two versions are swapped in one step: if anything fails, the current
+  version stays as it is.
+- The previous version is kept in `~/.local/atelier.app.previous`.
+- Nothing runs in the background: Atelier only looks for an update when you ask.
+
+<details>
+<summary>Install by hand, without the script</summary>
 
 ```bash
 curl -L https://github.com/WhiteMuush/Atelier/releases/latest/download/atelier-linux-x86_64.tar.zst | tar -I zstd -x -C ~/.local
-```
-
-Run the same command again to update.
-
-<details>
-<summary>First time only: add the atelier command and the app menu entry</summary>
-
-```bash
-mkdir -p ~/.local/bin ~/.local/share/applications
+mkdir -p ~/.local/bin
 ln -sfn ~/.local/atelier.app/bin/atelier ~/.local/bin/atelier
-curl -L https://raw.githubusercontent.com/WhiteMuush/Atelier/main/atelier/build/atelier.desktop.in \
-  | sed -e "s|@BIN@|$HOME/.local/atelier.app/bin/atelier|g" \
-        -e "s|@ICON@|$HOME/.local/atelier.app/share/icons/hicolor/512x512/apps/atelier.png|g" \
-  > ~/.local/share/applications/dev.atelier.Atelier.desktop
 ```
 
 </details>
 
-### Build from source (Linux)
+### Build from source (optional)
 
-Atelier builds inside a [distrobox](https://distrobox.it) container, so nothing is layered onto your system.
+Only needed to work on Atelier itself. The build takes about an hour the first
+time and a lot of memory. It runs inside a [distrobox](https://distrobox.it)
+container, so nothing is layered onto your system.
 
 ```bash
 git clone https://github.com/WhiteMuush/Atelier.git

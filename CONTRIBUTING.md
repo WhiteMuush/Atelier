@@ -17,7 +17,15 @@ go to Atelier only; they are not sent upstream to Zed Industries.
 
 ## Building and testing
 
-Everything goes through `just` (run `just --list` for the full list):
+You do not have to compile anything on your computer:
+
+- Push a branch named `feat/...`, `fix/...` or `ci/...`, or open a pull request.
+- The [Atelier checks](.github/workflows/atelier_checks.yml) run on GitHub:
+  formatting, clippy and tests of `atelier_dashboard` and of every crate you
+  changed, plus the shell scripts.
+
+To build locally anyway, everything goes through `just` (run `just --list` for
+the full list):
 
 1. `just deps` creates the build container (once).
 2. `just check` compiles the dashboard crate quickly.
@@ -25,8 +33,20 @@ Everything goes through `just` (run `just --list` for the full list):
 4. `just clippy` and `just fmt` keep the code clean.
 5. `just build` produces the release build, then `just install` installs it.
 
-Build and run Atelier locally, then test your change by hand before opening a
-PR. For visual changes, attach screenshots or a short video.
+Test your change by hand before opening a PR when you can. For visual changes,
+attach screenshots or a short video.
+
+## Publishing a release
+
+1. Open the [Atelier release](https://github.com/WhiteMuush/Atelier/actions/workflows/atelier_release.yml)
+   workflow and click **Run workflow** on `main`.
+2. Leave the version empty to use the date of today, for example
+   `atelier-2026.12.31`.
+3. GitHub builds the archive, starts it once, then creates the tag and the
+   release. `atelier-update` finds it from there.
+
+Pushing a tag `atelier-*` does the same. Untick **Publish** to only get the
+archive as a workflow artifact.
 
 ## Code from Zed
 
