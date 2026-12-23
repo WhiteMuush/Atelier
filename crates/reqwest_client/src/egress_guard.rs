@@ -17,7 +17,9 @@ pub fn check(uri: &Uri) -> Result<(), String> {
     if host == EXTENSION_CATALOGUE_HOST && uri.path().starts_with(EXTENSION_CATALOGUE_PATH) {
         return Ok(());
     }
-    Err(format!("Atelier blocked a request to Zed Industries: {uri}"))
+    Err(format!(
+        "Atelier blocked a request to Zed Industries: {uri}"
+    ))
 }
 
 #[cfg(test)]
@@ -40,12 +42,16 @@ mod tests {
     #[test]
     fn allows_the_extension_catalogue() {
         assert!(verdict("https://api.zed.dev/extensions?filter=docker"));
-        assert!(verdict("https://api.zed.dev/extensions/ansible/0.3.0/download"));
+        assert!(verdict(
+            "https://api.zed.dev/extensions/ansible/0.3.0/download"
+        ));
     }
 
     #[test]
     fn allows_everything_else() {
-        assert!(verdict("https://github.com/rust-lang/rust-analyzer/releases"));
+        assert!(verdict(
+            "https://github.com/rust-lang/rust-analyzer/releases"
+        ));
         assert!(verdict("https://registry.npmjs.org/pyright"));
         assert!(verdict("https://notzed.dev/"));
         assert!(verdict("https://zed.dev.example.com/"));
