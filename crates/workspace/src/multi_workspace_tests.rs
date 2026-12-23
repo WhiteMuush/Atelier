@@ -1884,3 +1884,37 @@ async fn test_nearest_retained_workspace_skips_disconnected_workspace(cx: &mut T
         );
     });
 }
+
+#[gpui::test]
+async fn test_move_project_group_to_takes_the_place_of_the_target(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    for root in ["/root_a", "/root_b", "/root_c"] {
+        fs.insert_tree(root, json!({ "file.txt": "" })).await;
+    }
+    let project_a = Project::test(fs.clone(), ["/root_a".as_ref()], cx).await;
+    let project_b = Project::test(fs.clone(), ["/root_b".as_ref()], cx).await;
+    let project_c = Project::test(fs, ["/root_c".as_ref()], cx).await;
+
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.test_add_workspace(project_b, window, cx);
+        multi_workspace.test_add_workspace(project_c, window, cx);
+    });
+    cx.run_until_parked();
+
+    multi_workspace.update(cx, |multi_workspace, cx| {
+        let keys = multi_workspace.project_group_keys();
+        let [first, second, third] = keys.as_slice() else {
+            panic!("expected three projects, got {}", keys.len());
+        };
+        multi_workspace.move_project_group_to(first, third, cx);
+        assert_eq!(
+            multi_workspace.project_group_keys(),
+            [second.clone(), third.clone(), first.clone()]
+        );
+        multi_workspace.move_project_group_to(first, second, cx);
+        assert_eq!(multi_workspace.project_group_keys(), keys);
+    });
+}

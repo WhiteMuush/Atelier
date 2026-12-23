@@ -5241,7 +5241,14 @@ mod tests {
             window.draw(cx).clear(cx);
         });
 
-        // mouse_wheel_zoom is disabled by default — zoom should not work.
+        // With mouse_wheel_zoom disabled, zoom should not work.
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.mouse_wheel_zoom = Some(false);
+                });
+            });
+        });
         let initial_font_size =
             cx.update(|_, cx| ThemeSettings::get_global(cx).buffer_font_size(cx).as_f32());
 

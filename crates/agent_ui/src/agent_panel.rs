@@ -100,7 +100,7 @@ use util::ResultExt as _;
 use workspace::{
     CollaboratorId, DraggedSelection, DraggedTab, MultiWorkspace, PathList, SerializedPathList,
     ToggleWorkspaceSidebar, ToggleZoom, ToolbarItemView, Workspace, WorkspaceId,
-    dock::{DockPosition, Panel, PanelEvent},
+    dock::{DockPosition, Panel, PanelEvent, PanelSizeState},
     item::{ItemEvent, ItemHandle},
     notifications::NotifyTaskExt as _,
 };
@@ -4495,6 +4495,46 @@ impl AgentPanel {
         }
     }
 
+    /// Ctrl and the wheel change the size of the conversation. Listens before the lists and
+    /// editors of the panel, which would scroll.
+    fn render_wheel_zoom(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if !matches!(self.visible_font_size(), WhichFontSize::AgentFont)
+            || !editor::EditorSettings::get_global(cx).mouse_wheel_zoom
+        {
+            return None;
+        }
+        let panel = cx.weak_entity();
+        Some(
+            gpui::canvas(
+                |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+                move |_, hitbox, window, _| {
+                    window.on_mouse_event(move |event: &gpui::ScrollEvent, phase, window, cx| {
+                        if phase != gpui::DispatchPhase::Capture
+                            || !event.modifiers.secondary(cx)
+                            || !hitbox.should_handle_scroll(window)
+                        {
+                            return;
+                        }
+                        let up = match event.delta {
+                            gpui::ScrollDelta::Pixels(pixels) => f32::from(pixels.y),
+                            gpui::ScrollDelta::Lines(lines) => lines.y,
+                        };
+                        if up != 0. {
+                            panel
+                                .update(cx, |panel, cx| {
+                                    panel.handle_font_size_action(false, px(up.signum()), cx)
+                                })
+                                .ok();
+                        }
+                        cx.stop_propagation();
+                    });
+                },
+            )
+            .absolute()
+            .size_full(),
+        )
+    }
+
     fn visible_font_size(&self) -> WhichFontSize {
         self.base_view.which_font_size_used()
     }
@@ -5085,6 +5125,16 @@ impl Focusable for AgentPanel {
     }
 }
 
+/// The agent's share of the width against 1 for each column of code, until the user drags the edge.
+const DEFAULT_FLEX: f32 = 0.5;
+/// The agent's share of the height on a vertical screen, where it sits under the code.
+const PORTRAIT_HEIGHT: f32 = 0.4;
+
+/// A vertical screen, and not just a window tiled on half of a horizontal one.
+fn is_portrait(window: gpui::Size<Pixels>) -> bool {
+    window.height > window.width * 1.25
+}
+
 fn agent_panel_dock_position(cx: &App) -> DockPosition {
     AgentSettings::get_global(cx).dock.into()
 }
@@ -5119,7 +5169,10 @@ impl Panel for AgentPanel {
         }
     }
 
-    fn position(&self, _window: &Window, cx: &App) -> DockPosition {
+    fn position(&self, window: &Window, cx: &App) -> DockPosition {
+        if is_portrait(window.viewport_size()) {
+            return DockPosition::Bottom;
+        }
         agent_panel_dock_position(cx)
     }
 
@@ -5145,7 +5198,16 @@ impl Panel for AgentPanel {
         let settings = AgentSettings::get_global(cx);
         match self.position(window, cx) {
             DockPosition::Left | DockPosition::Right => settings.default_width,
-            DockPosition::Bottom => settings.default_height,
+            DockPosition::Bottom => settings
+                .default_height
+                .max(window.viewport_size().height * PORTRAIT_HEIGHT),
+        }
+    }
+
+    fn initial_size_state(&self, _window: &Window, _cx: &App) -> PanelSizeState {
+        PanelSizeState {
+            size: None,
+            flex: Some(DEFAULT_FLEX),
         }
     }
 
@@ -6758,6 +6820,7 @@ impl Render for AgentPanel {
             .relative()
             .size_full()
             .justify_between()
+            .children(self.render_wheel_zoom(cx))
             .track_focus(&self.focus_handle)
             .bg(cx.theme().colors().panel_background)
             .on_action(cx.listener(|this, action: &NewThread, window, cx| {
@@ -7189,6 +7252,16 @@ mod tests {
                 }
             });
         });
+    }
+
+    #[test]
+    fn only_a_vertical_screen_is_portrait() {
+        let portrait = |width, height| is_portrait(gpui::size(px(width), px(height)));
+        assert!(portrait(1080., 1920.));
+        assert!(portrait(1200., 1600.));
+        assert!(!portrait(1920., 1080.));
+        assert!(!portrait(960., 1080.));
+        assert!(!portrait(1280., 1440.));
     }
 
     #[test]
