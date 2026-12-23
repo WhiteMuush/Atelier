@@ -46,7 +46,7 @@ impl Tool {
     pub fn label(self) -> &'static str {
         match self {
             Tool::Ci => "CI",
-            Tool::Docker => "Docker",
+            Tool::Docker => "Containers",
             Tool::Kubernetes => "Kubernetes",
             Tool::Helm => "Helm",
             Tool::Terraform => "Terraform",
@@ -135,7 +135,8 @@ pub fn summary(snapshot: &Snapshot, tool: Tool) -> Option<ToolSummary> {
                     .filter(|container| container.is_running())
                     .count();
                 Some(ToolSummary {
-                    health: if running == total {
+                    // Nothing started is a choice, not a problem.
+                    health: if running == total || running == 0 {
                         Health::Success
                     } else {
                         Health::Warning
@@ -483,6 +484,7 @@ mod tests {
             image: String::new(),
             mounts: Vec::new(),
             networks: Vec::new(),
+            labels: Default::default(),
         }
     }
 
@@ -579,6 +581,9 @@ mod tests {
             docker: Some(Ok(Docker {
                 engine: "docker",
                 compose: true,
+                compose_installed: true,
+                files: Default::default(),
+                others: Vec::new(),
                 containers: vec![container("web", "running"), container("db", "exited")],
                 images: Ok(Vec::new()),
             })),

@@ -8,6 +8,7 @@ mod ansible_project;
 mod ansible_view;
 mod ci;
 mod commands;
+mod container_files;
 mod docker;
 mod docker_actions;
 mod form;

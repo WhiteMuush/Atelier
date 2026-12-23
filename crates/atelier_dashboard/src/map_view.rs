@@ -149,6 +149,13 @@ fn collect(root: &Path, snapshot: Option<&Snapshot>) -> Input {
         return input;
     };
     if let Some(Ok(docker)) = &snapshot.docker {
+        input.images = docker
+            .files
+            .images
+            .iter()
+            .filter(|image| image.path != Path::new("Dockerfile"))
+            .map(|image| (image.name.clone(), image.path.clone()))
+            .collect();
         input.containers = docker
             .containers
             .iter()

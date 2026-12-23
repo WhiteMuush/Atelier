@@ -552,13 +552,13 @@ impl AgentMap {
     }
 
     fn render_zone(&self, index: usize, zone: &Zone, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors();
         let workspace = zone.workspace.clone();
         let cards: Vec<AnyElement> = self
             .shown_cards(zone)
             .into_iter()
             .map(|card| self.render_card(card, cx))
             .collect();
+        let colors = cx.theme().colors();
         v_flex()
             .w_full()
             .flex_none()

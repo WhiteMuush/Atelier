@@ -14,13 +14,6 @@ use crate::pipeline::Provider;
 // Cluster and CI commands can hang on an unreachable server; the dashboard must stay responsive.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
-const COMPOSE_FILES: [&str; 4] = [
-    "compose.yaml",
-    "compose.yml",
-    "docker-compose.yaml",
-    "docker-compose.yml",
-];
-
 /// `None` hides the section: the tool is missing or the project does not use it.
 pub type Probe<T> = Option<Result<T, SharedString>>;
 
@@ -39,7 +32,14 @@ pub struct Docker {
     /// `docker`, or `podman` when Docker is not installed.
     pub engine: &'static str,
     pub compose: bool,
+    /// `podman compose` only passes the command on to another program, which may be missing.
+    pub compose_installed: bool,
+    /// What the project describes, started or not.
+    pub files: crate::container_files::ContainerFiles,
+    /// Those of the project's Compose files, or all that run when it has none.
     pub containers: Vec<Container>,
+    /// The other containers of the computer.
+    pub others: Vec<Container>,
     pub images: Result<Vec<crate::docker::Image>, SharedString>,
 }
 
@@ -62,6 +62,30 @@ pub struct Container {
     pub mounts: Vec<String>,
     #[serde(rename = "Networks", default, deserialize_with = "deserialize_names")]
     pub networks: Vec<String>,
+    #[serde(rename = "Labels", default, deserialize_with = "deserialize_labels")]
+    pub labels: HashMap<String, String>,
+}
+
+// Docker joins them as `key=value,key=value`, Podman gives an object.
+fn deserialize_labels<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HashMap<String, String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Labels {
+        Joined(String),
+        Named(HashMap<String, String>),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Labels::deserialize(deserializer)? {
+        Labels::Joined(labels) => labels
+            .split(',')
+            .filter_map(|label| label.split_once('='))
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect(),
+        Labels::Named(labels) => labels,
+        Labels::Other(_) => HashMap::new(),
+    })
 }
 
 // Docker joins them with commas, Podman gives an array.
@@ -104,6 +128,18 @@ fn deserialize_name<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
 impl Container {
     pub fn is_running(&self) -> bool {
         self.state == "running"
+    }
+
+    pub fn compose_project(&self) -> Option<&str> {
+        self.labels
+            .get("com.docker.compose.project")
+            .map(String::as_str)
+    }
+
+    pub fn compose_service(&self) -> Option<&str> {
+        self.labels
+            .get("com.docker.compose.service")
+            .map(String::as_str)
     }
 }
 
@@ -497,11 +533,8 @@ pub async fn snapshot(executor: BackgroundExecutor, root: PathBuf) -> Snapshot {
 }
 
 async fn probe_docker(executor: &BackgroundExecutor, root: &Path) -> Probe<Docker> {
-    let compose = COMPOSE_FILES.iter().any(|file| root.join(file).is_file());
-    let dockerfile = ["Dockerfile", "Containerfile"]
-        .iter()
-        .any(|file| root.join(file).is_file());
-    if !(compose || dockerfile) {
+    let files = crate::container_files::find(root);
+    if files.composes.is_empty() && files.images.is_empty() {
         return None;
     }
     let Some(engine) = ["docker", "podman"]
@@ -512,72 +545,45 @@ async fn probe_docker(executor: &BackgroundExecutor, root: &Path) -> Probe<Docke
             "Install Docker or Podman to manage the containers".into()
         ));
     };
-    let containers = async {
-        match (engine, compose) {
-            ("docker", true) => {
-                run(
-                    executor,
-                    root,
-                    engine,
-                    &["compose", "ps", "--all", "--format", "json"],
-                )
-                .await
-            }
-            // `podman compose ps` depends on the installed provider; the project label is stable.
-            (_, true) => {
-                let filter = format!("label=com.docker.compose.project={}", compose_project(root));
-                run(
-                    executor,
-                    root,
-                    engine,
-                    &[
-                        "ps",
-                        "--all",
-                        "--filter",
-                        filter.as_str(),
-                        "--format",
-                        "json",
-                    ],
-                )
-                .await
-            }
-            (_, false) => {
-                run(
-                    executor,
-                    root,
-                    engine,
-                    &["ps", "--no-trunc", "--format", "json"],
-                )
-                .await
-            }
-        }
-    };
+    let containers = run(
+        executor,
+        root,
+        engine,
+        &["ps", "--all", "--no-trunc", "--format", "json"],
+    );
     let images = run(executor, root, engine, &["images", "--format", "json"]);
     let (containers, images) = futures::join!(containers, images);
     let images = images
         .and_then(|output| crate::docker::parse_images(&output, chrono::Utc::now()))
         .map_err(to_shared);
+    let compose = !files.composes.is_empty();
+    let compose_installed =
+        engine == "docker" || installed("podman-compose") || installed("docker-compose");
     Some(
         containers
             .and_then(|output| parse_containers(&output))
-            .map(|containers| Docker {
-                engine,
-                compose,
-                containers,
-                images,
+            .map(|containers| {
+                let (containers, others) = containers.into_iter().partition(|container| {
+                    if !compose {
+                        return container.is_running();
+                    }
+                    files
+                        .composes
+                        .iter()
+                        .any(|file| container.compose_project() == Some(file.project.as_str()))
+                });
+                Docker {
+                    engine,
+                    compose,
+                    compose_installed,
+                    files,
+                    containers,
+                    others,
+                    images,
+                }
             })
             .map_err(to_shared),
     )
-}
-
-/// Compose's default project name: the folder name, lowercased, without special characters.
-fn compose_project(root: &Path) -> String {
-    root.file_name()
-        .map(|name| name.to_string_lossy().to_lowercase())
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect()
 }
 
 // Compose prints a JSON array before v2.21 and one object per line since.

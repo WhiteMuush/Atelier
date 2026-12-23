@@ -219,6 +219,8 @@ pub struct Input {
     pub pipeline: Option<(Pipeline, Vec<Check>)>,
     pub dockerfile: Option<String>,
     pub dockerignore: bool,
+    /// `(name, Dockerfile)` of the images built from other files than the root's.
+    pub images: Vec<(String, PathBuf)>,
     /// `(name, state, status, image)` of every container.
     pub containers: Vec<(String, String, String, String)>,
     pub dangling_images: usize,
@@ -1032,6 +1034,21 @@ pub fn build(input: Input) -> Map {
         );
         map.push_in(build, node)
     });
+    for (name, path) in &input.images {
+        let node = Node::new(
+            Layer::Build,
+            name.clone(),
+            format!("image · {}", path.display()),
+            Target::File {
+                path: path.clone(),
+                line: None,
+            },
+        );
+        let index = map.push_in(build, node);
+        for job in &build_jobs {
+            map.link(*job, index);
+        }
+    }
     if input.dockerfile.is_some() && !input.dockerignore {
         map.push_in(
             build,
@@ -1600,6 +1617,7 @@ mod tests {
             pipeline: Some((pipeline, checks)),
             dockerfile: Some("FROM node:latest\nCMD node app.js\n".into()),
             dockerignore: false,
+            images: vec![("shop-worker".into(), "worker/Dockerfile".into())],
             containers: vec![
                 (
                     "shop-web".into(),
