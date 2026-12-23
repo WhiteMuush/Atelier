@@ -233,6 +233,8 @@ mod tests {
 
     fn workload(name: &str, namespace: &str) -> Workload {
         Workload {
+            labels: Default::default(),
+            claims: Vec::new(),
             kind: WorkloadKind::Deployment,
             namespace: namespace.to_string().into(),
             name: name.to_string().into(),

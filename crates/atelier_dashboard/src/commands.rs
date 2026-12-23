@@ -329,6 +329,8 @@ mod tests {
 
     fn api() -> Workload {
         Workload {
+            labels: Default::default(),
+            claims: Vec::new(),
             kind: WorkloadKind::Deployment,
             namespace: "shop".into(),
             name: "api".into(),

@@ -6423,24 +6423,26 @@ impl AgentPanel {
                         .flex_none()
                         .gap_1()
                         .children(sandbox_status)
-                        .when(can_create_entries, |this| this.child(
-                            IconButton::new("agent-sessions", IconName::Thread)
-                                .icon_size(IconSize::Small)
-                                .tooltip(|_, cx| {
-                                    Tooltip::for_action(
-                                        "All Sessions",
-                                        &zed_actions::agent::ShowSessions,
-                                        cx,
-                                    )
-                                })
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(
-                                        Box::new(zed_actions::agent::ShowSessions),
-                                        cx,
-                                    )
-                                }),
-                        )
-                        .child(new_thread_menu))
+                        .when(can_create_entries, |this| {
+                            this.child(
+                                IconButton::new("agent-sessions", IconName::Thread)
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(|_, cx| {
+                                        Tooltip::for_action(
+                                            "All Sessions",
+                                            &zed_actions::agent::ShowSessions,
+                                            cx,
+                                        )
+                                    })
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(
+                                            Box::new(zed_actions::agent::ShowSessions),
+                                            cx,
+                                        )
+                                    }),
+                            )
+                            .child(new_thread_menu)
+                        })
                         .child(full_screen_button)
                         .child(self.render_panel_options_menu(window, cx)),
                 )

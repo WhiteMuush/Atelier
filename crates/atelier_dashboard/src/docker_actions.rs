@@ -354,7 +354,7 @@ impl DashboardPanel {
         self.open_form(
             "Pull an image",
             vec![Field {
-                label: "Image (repository:tag)",
+                label: "Image (repository:tag)".into(),
                 value: String::new(),
             }],
             move |values| match docker::pull_args(&values[0]) {

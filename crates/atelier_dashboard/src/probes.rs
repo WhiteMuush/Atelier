@@ -57,6 +57,34 @@ pub struct Container {
     pub status: String,
     #[serde(rename = "Image", default)]
     pub image: String,
+    /// Named volumes and folders of the host.
+    #[serde(rename = "Mounts", default, deserialize_with = "deserialize_names")]
+    pub mounts: Vec<String>,
+    #[serde(rename = "Networks", default, deserialize_with = "deserialize_names")]
+    pub networks: Vec<String>,
+}
+
+// Docker joins them with commas, Podman gives an array.
+fn deserialize_names<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Names {
+        Joined(String),
+        Many(Vec<String>),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Names::deserialize(deserializer)? {
+        Names::Joined(names) => names
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Names::Many(names) => names,
+        Names::Other(_) => Vec::new(),
+    })
 }
 
 // Podman lists every name of a container in an array; Docker gives one string.
@@ -86,6 +114,8 @@ pub struct Kubernetes {
     pub namespace: SharedString,
     /// Sorted by namespace, then name.
     pub workloads: Result<Vec<Workload>, SharedString>,
+    /// None when the cluster does not let it be listed.
+    pub network: Option<crate::kube_network::Network>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +150,10 @@ pub struct Workload {
     pub created: Option<String>,
     /// The Helm release that installed it.
     pub release: Option<String>,
+    /// Labels of its pods, which services select.
+    pub labels: std::collections::BTreeMap<String, String>,
+    /// Volume claims its pods mount, `<name>-*` for those a stateful set makes.
+    pub claims: Vec<String>,
 }
 
 impl Workload {
@@ -158,6 +192,8 @@ pub struct Ansible {
     pub inventory_arg: Option<String>,
     pub inventory: Result<crate::ansible::Inventory, SharedString>,
     pub playbooks: Vec<String>,
+    /// How the project itself runs them.
+    pub project: crate::ansible_project::Project,
 }
 
 pub struct Helm {
@@ -251,7 +287,13 @@ pub async fn run_output(
     args: &[impl AsRef<OsStr>],
     timeout: Duration,
 ) -> Result<std::process::Output> {
-    let mut command = util::command::new_command(program);
+    // A program of the project, such as `.venv/bin/ansible`, is named from its root.
+    let path = if program.contains('/') {
+        cwd.join(program)
+    } else {
+        PathBuf::from(program)
+    };
+    let mut command = util::command::new_command(path);
     command
         .args(args)
         .current_dir(cwd)
@@ -499,7 +541,15 @@ async fn probe_docker(executor: &BackgroundExecutor, root: &Path) -> Probe<Docke
                 )
                 .await
             }
-            (_, false) => run(executor, root, engine, &["ps", "--format", "json"]).await,
+            (_, false) => {
+                run(
+                    executor,
+                    root,
+                    engine,
+                    &["ps", "--no-trunc", "--format", "json"],
+                )
+                .await
+            }
         }
     };
     let images = run(executor, root, engine, &["images", "--format", "json"]);
@@ -578,15 +628,17 @@ async fn probe_kubernetes(executor: &BackgroundExecutor, root: &Path) -> Probe<K
                 .collect()
         })
         .unwrap_or_default();
-    let workloads = list_workloads(executor, root, &context, &config)
-        .await
-        .map_err(|error| {
-            let message = format!("{error:#}");
-            match unreachable_hint(&context, &message) {
-                Some(hint) => SharedString::from(format!("{message}. {hint}")),
-                None => SharedString::from(message),
-            }
-        });
+    let (workloads, network) = futures::join!(
+        list_workloads(executor, root, &context, &config),
+        list_network(executor, root, &context, &config),
+    );
+    let workloads = workloads.map_err(|error| {
+        let message = format!("{error:#}");
+        match unreachable_hint(&context, &message) {
+            Some(hint) => SharedString::from(format!("{message}. {hint}")),
+            None => SharedString::from(message),
+        }
+    });
     let namespace = config
         .namespace
         .clone()
@@ -596,7 +648,34 @@ async fn probe_kubernetes(executor: &BackgroundExecutor, root: &Path) -> Probe<K
         contexts,
         namespace: namespace.into(),
         workloads,
+        network,
     }))
+}
+
+/// The map only draws less without it, so an error is not worth a message.
+async fn list_network(
+    executor: &BackgroundExecutor,
+    root: &Path,
+    context: &str,
+    config: &ContextConfig,
+) -> Option<crate::kube_network::Network> {
+    let namespace = config.namespace.as_deref().unwrap_or("default");
+    for scope in [
+        vec!["--all-namespaces"],
+        // Listing the whole cluster may be forbidden.
+        vec!["--namespace", namespace],
+    ] {
+        let mut args = vec!["--context", context, "--request-timeout=5s", "get"];
+        args.push(crate::kube_network::KINDS);
+        args.extend(scope);
+        args.extend(["--output", "json"]);
+        match run(executor, root, "kubectl", &args).await {
+            Ok(output) => return crate::kube_network::parse(&output).ok(),
+            Err(error) if is_forbidden(&format!("{error:#}")) => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// At most two requests to the cluster, however many namespaces it has.
@@ -770,13 +849,18 @@ fn parse_workloads(output: &str) -> Result<Vec<Workload>> {
         annotations: Option<HashMap<String, String>>,
     }
     #[derive(Deserialize, Default)]
+    #[serde(rename_all = "camelCase")]
     struct Spec {
         replicas: Option<u32>,
         #[serde(default)]
         template: Template,
+        #[serde(default)]
+        volume_claim_templates: Vec<serde_json::Value>,
     }
     #[derive(Deserialize, Default)]
     struct Template {
+        #[serde(default)]
+        metadata: serde_json::Value,
         #[serde(default)]
         spec: PodSpec,
     }
@@ -784,6 +868,8 @@ fn parse_workloads(output: &str) -> Result<Vec<Workload>> {
     struct PodSpec {
         #[serde(default)]
         containers: Vec<ContainerSpec>,
+        #[serde(default)]
+        volumes: Vec<serde_json::Value>,
     }
     #[derive(Deserialize, Default)]
     struct ContainerSpec {
@@ -815,8 +901,27 @@ fn parse_workloads(output: &str) -> Result<Vec<Workload>> {
                 "StatefulSet" => WorkloadKind::StatefulSet,
                 _ => return None,
             };
+            let named = |value: &serde_json::Value, pointer: &str| {
+                Some(value.pointer(pointer)?.as_str()?.to_string())
+            };
+            let mounted = item
+                .spec
+                .template
+                .spec
+                .volumes
+                .iter()
+                .filter_map(|volume| named(volume, "/persistentVolumeClaim/claimName"));
+            let made = item
+                .spec
+                .volume_claim_templates
+                .iter()
+                .filter_map(|template| named(template, "/metadata/name"))
+                .map(|template| format!("{template}-{}-*", item.metadata.name));
+            let claims = mounted.chain(made).collect();
             Some(Workload {
                 kind,
+                labels: crate::kube_network::string_map(item.spec.template.metadata.get("labels")),
+                claims,
                 namespace: item.metadata.namespace.into(),
                 name: item.metadata.name.into(),
                 ready: item.status.ready_replicas.unwrap_or(0),
@@ -898,24 +1003,56 @@ async fn probe_ansible(executor: &BackgroundExecutor, root: &Path) -> Probe<Ansi
     if !crate::ansible::is_ansible_project(root) {
         return None;
     }
-    if !installed("ansible-inventory") {
+    let program = crate::ansible_project::program(root, "ansible-inventory");
+    if !root.join(&program).is_file() && !installed(&program) {
         return Some(Err("Ansible is not installed".into()));
     }
     let inventory_arg = crate::ansible::inventory_arg(root);
-    let inventory = run(
-        executor,
-        root,
-        "ansible-inventory",
-        &crate::ansible::inventory_args(inventory_arg.as_deref()),
-    )
-    .await
-    .and_then(|output| crate::ansible::parse_inventory(&output))
-    .map_err(to_shared);
+    let playbooks = crate::ansible::find_playbooks(root);
+    let (inventory, collections) = futures::join!(
+        ansible_inventory(executor, root, &program, inventory_arg.as_deref()),
+        ansible_collections(executor, root),
+    );
+    let project = crate::ansible_project::read(root, &playbooks, collections.as_deref());
     Some(Ok(Ansible {
         inventory_arg,
-        inventory,
-        playbooks: crate::ansible::find_playbooks(root),
+        inventory: inventory.map_err(to_shared),
+        playbooks,
+        project,
     }))
+}
+
+async fn ansible_inventory(
+    executor: &BackgroundExecutor,
+    root: &Path,
+    program: &str,
+    inventory: Option<&str>,
+) -> Result<crate::ansible::Inventory> {
+    let args = crate::ansible::inventory_args(inventory);
+    let output = match run(executor, root, program, &args).await {
+        // Encrypted variables need a password that nobody can type here. The hosts do not.
+        Err(error) if format!("{error:#}").to_lowercase().contains("vault") => {
+            let mut without_vars = vec![
+                "ANSIBLE_VARS_ENABLED=".to_string(),
+                // `env` runs in the project's folder, where a relative program is found.
+                program.to_string(),
+            ];
+            without_vars.extend(args);
+            run(executor, root, "env", &without_vars).await?
+        }
+        output => output?,
+    };
+    crate::ansible::parse_inventory(&output)
+}
+
+/// None when nothing is required, or when Ansible cannot tell.
+async fn ansible_collections(executor: &BackgroundExecutor, root: &Path) -> Option<String> {
+    if !crate::ansible_project::has_requirements(root) {
+        return None;
+    }
+    let program = crate::ansible_project::program(root, "ansible-galaxy");
+    let args = ["collection", "list", "--format", "json"];
+    run(executor, root, &program, &args).await.ok()
 }
 
 async fn probe_helm(executor: &BackgroundExecutor, root: &Path) -> Probe<Helm> {
@@ -1102,6 +1239,8 @@ mod tests {
     #[test]
     fn builds_kubectl_arguments_for_a_workload() {
         let workload = Workload {
+            labels: Default::default(),
+            claims: Vec::new(),
             kind: WorkloadKind::StatefulSet,
             namespace: "ossa-soc-misp".into(),
             name: "misp".into(),

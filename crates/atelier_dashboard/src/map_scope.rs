@@ -362,6 +362,8 @@ mod tests {
 
     fn workload(name: &str, image: &str, release: Option<&str>) -> Workload {
         Workload {
+            labels: Default::default(),
+            claims: Vec::new(),
             kind: WorkloadKind::Deployment,
             namespace: "web".into(),
             name: name.to_string().into(),

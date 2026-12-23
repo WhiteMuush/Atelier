@@ -7,7 +7,7 @@ use ui::prelude::*;
 use workspace::ModalView;
 
 pub struct Field {
-    pub label: &'static str,
+    pub label: SharedString,
     pub value: String,
 }
 
@@ -16,7 +16,7 @@ type Submit = Box<dyn FnOnce(Vec<String>, &mut Window, &mut App)>;
 
 pub struct FormModal {
     title: SharedString,
-    fields: Vec<(&'static str, Entity<Editor>)>,
+    fields: Vec<(SharedString, Entity<Editor>)>,
     preview: Preview,
     /// The production target the user must type to confirm.
     confirm_word: Option<String>,
@@ -68,7 +68,10 @@ impl FormModal {
         };
         let fields = fields
             .into_iter()
-            .map(|field| (field.label, single_line(&field.value, field.label, cx)))
+            .map(|field| {
+                let editor = single_line(&field.value, &field.label, cx);
+                (field.label, editor)
+            })
             .collect();
         let confirm_editor = confirm_word
             .as_ref()
@@ -140,7 +143,7 @@ impl Render for FormModal {
                 v_flex()
                     .gap_1()
                     .child(
-                        Label::new(*label)
+                        Label::new(label.clone())
                             .size(LabelSize::Small)
                             .color(Color::Muted),
                     )

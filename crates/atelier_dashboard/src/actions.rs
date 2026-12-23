@@ -541,7 +541,7 @@ impl DashboardPanel {
         self.open_form(
             "Push the chart to an OCI registry",
             vec![Field {
-                label: "Registry (for example harbor.example.com/charts)",
+                label: "Registry (for example harbor.example.com/charts)".into(),
                 value: registry,
             }],
             move |values| commands::helm_push(&preview_chart, &preview_path, &values[0]),
@@ -612,15 +612,15 @@ impl DashboardPanel {
             "Deploy the chart",
             vec![
                 Field {
-                    label: "Release name",
+                    label: "Release name".into(),
                     value: chart.name,
                 },
                 Field {
-                    label: "Namespace",
+                    label: "Namespace".into(),
                     value: namespace,
                 },
                 Field {
-                    label: "Values file",
+                    label: "Values file".into(),
                     value: values,
                 },
             ],
@@ -643,11 +643,11 @@ impl DashboardPanel {
             "Pull a chart",
             vec![
                 Field {
-                    label: "Chart (oci://… or repository/chart)",
+                    label: "Chart (oci://… or repository/chart)".into(),
                     value: String::new(),
                 },
                 Field {
-                    label: "Folder",
+                    label: "Folder".into(),
                     value: "charts".into(),
                 },
             ],
@@ -797,11 +797,11 @@ impl DashboardPanel {
             "Upgrade the release to another chart version",
             vec![
                 Field {
-                    label: "Chart (oci://…, repository/chart or folder)",
+                    label: "Chart (oci://…, repository/chart or folder)".into(),
                     value: String::new(),
                 },
                 Field {
-                    label: "Version",
+                    label: "Version".into(),
                     value: String::new(),
                 },
             ],
@@ -903,11 +903,11 @@ impl DashboardPanel {
             },
             vec![
                 Field {
-                    label: "Image (for example harbor.example.com/shop/api)",
+                    label: "Image (for example harbor.example.com/shop/api)".into(),
                     value: image,
                 },
                 Field {
-                    label: "Tag (current commit)",
+                    label: "Tag (current commit)".into(),
                     value: tag,
                 },
             ],

@@ -2,12 +2,16 @@
 //! Every card says what is in place and what is wrong; ghost cards say what is missing and
 //! struck cards what could go. Each verdict comes from a written rule and carries its reason.
 
-use std::path::PathBuf;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 use crate::{
     Tool,
     ansible::Inventory,
-    pipeline::{Check, Pipeline, Role},
+    kube_network::Network,
+    pipeline::{Check, Job, Pipeline, Provider, Role},
     probes::Workload,
     terraform::{self, ConfigFacts, StateResource},
 };
@@ -73,6 +77,11 @@ pub enum Target {
         namespace: String,
         resource: String,
     },
+    /// What surrounds the workloads: a service, an ingress or a volume claim.
+    ClusterObject {
+        namespace: String,
+        resource: String,
+    },
     Release {
         name: String,
         namespace: String,
@@ -96,6 +105,9 @@ pub struct Node {
     pub zone: bool,
     /// What a CI job does, or what a missing one would do.
     pub role: Option<Role>,
+    /// A zone that is one step of a chain: its cards are stacked, and the steps follow each
+    /// other from left to right.
+    pub step: bool,
 }
 
 impl Node {
@@ -116,6 +128,7 @@ impl Node {
             parent: None,
             zone: false,
             role: None,
+            step: false,
         }
     }
 
@@ -143,7 +156,10 @@ impl Node {
                 ) || self.layer == Layer::Build && !self.zone && !chart
             }
             Tool::Kubernetes => {
-                matches!(self.target, Target::Workload { .. }) || self.role == Some(Role::Deploy)
+                matches!(
+                    self.target,
+                    Target::Workload { .. } | Target::ClusterObject { .. }
+                ) || self.role == Some(Role::Deploy)
             }
             Tool::Helm => chart || matches!(self.target, Target::Release { .. }),
             Tool::Terraform => matches!(
@@ -210,6 +226,9 @@ pub struct Input {
     /// The inventory and every playbook with the `hosts:` of its plays.
     pub ansible: Option<(Inventory, Vec<(String, Vec<String>)>)>,
     pub workloads: Vec<Workload>,
+    pub network: Option<Network>,
+    /// `(name, volumes, networks)` of the containers.
+    pub container_links: Vec<(String, Vec<String>, Vec<String>)>,
     pub releases: Vec<Release>,
     pub charts: Vec<Chart>,
     /// The image repositories of the charts in the project, from their `values.yaml`.
@@ -364,16 +383,37 @@ impl Map {
                 Layer::Ci | Layer::Build | Layer::Config
             )
         };
-        let rows: [Vec<usize>; 2] = [
+        let mut placed: Vec<usize> = Vec::new();
+        let mut rows: [Vec<usize>; 2] = [
             roots.iter().copied().filter(flow).collect(),
             roots.iter().copied().filter(|index| !flow(index)).collect(),
         ];
         let mut y = metrics.padding + metrics.arc_room;
         let mut width: f32 = 0.;
-        for row in rows.iter().filter(|row| !row.is_empty()) {
+        for row in rows.iter_mut().filter(|row| !row.is_empty()) {
+            // Each zone goes under what it is linked to, so that the arrows do not cross.
+            let above = |index: usize| -> f32 {
+                let linked: Vec<f32> = self
+                    .edges
+                    .iter()
+                    .map(|&(from, to)| (self.root_of(from), self.root_of(to)))
+                    .filter(|&(from, to)| to == index && placed.contains(&from))
+                    .map(|(from, _)| rects[from].x + rects[from].w / 2.)
+                    .collect();
+                if linked.is_empty() {
+                    f32::MAX
+                } else {
+                    linked.iter().sum::<f32>() / linked.len() as f32
+                }
+            };
+            let mut order: Vec<(f32, usize)> =
+                row.iter().map(|&index| (above(index), index)).collect();
+            order.sort_by(|left, right| left.0.total_cmp(&right.0));
+            *row = order.into_iter().map(|(_, index)| index).collect();
             let mut x = metrics.padding;
             let mut tallest: f32 = 0.;
-            for &root in row {
+            for &root in row.iter() {
+                placed.push(root);
                 place(root, x, y, &children, &mut rects);
                 x += rects[root].w + metrics.zone_gap;
                 tallest = tallest.max(rects[root].h);
@@ -456,6 +496,9 @@ pub fn offset_to_focus(rects: &[Rect], focus: &[bool], view: (f32, f32)) -> (f32
     (offset(left, right, view.0), offset(top, bottom, view.1))
 }
 
+/// How many cards a step stacks before it takes another column.
+const STEP_ROWS: usize = 8;
+
 /// Sizes `index` and its zones; children are packed in rows that wrap.
 fn measure(
     index: usize,
@@ -475,8 +518,21 @@ fn measure(
     for &child in &children[index] {
         measure(child, nodes, children, metrics, rects);
     }
-    let cards_wide =
-        metrics.columns as f32 * metrics.card_w + (metrics.columns as f32 - 1.) * metrics.gap;
+    let chain = children[index].iter().any(|&child| nodes[child].step);
+    let cards_wide = if nodes[index].step {
+        let columns = children[index].len().div_ceil(STEP_ROWS).max(1) as f32;
+        columns * metrics.card_w + (columns - 1.) * metrics.gap
+    } else if chain {
+        f32::INFINITY
+    } else {
+        metrics.columns as f32 * metrics.card_w + (metrics.columns as f32 - 1.) * metrics.gap
+    };
+    // Between two steps of a chain there is an arrow.
+    let gap_after = if chain {
+        metrics.zone_gap * 1.6
+    } else {
+        metrics.gap
+    };
     let limit = children[index]
         .iter()
         .map(|&child| rects[child].w)
@@ -494,9 +550,9 @@ fn measure(
         }
         rects[child].x = x;
         rects[child].y = y;
-        x += size.w + metrics.gap;
+        x += size.w + gap_after;
         row_h = row_h.max(size.h);
-        widest = widest.max(x - metrics.gap);
+        widest = widest.max(x - gap_after);
         previous_zone = Some(nodes[child].zone);
     }
     let content_h = if children[index].is_empty() {
@@ -543,6 +599,373 @@ pub fn is_release_of(release_chart: &str, chart: &str) -> bool {
         .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
 }
 
+/// Cards of a pipeline step shown before the rest is folded into one.
+const JOBS_SHOWN: usize = 4;
+/// Workflows drawn as a chain of their own before the rest is folded into one card.
+const WORKFLOWS_SHOWN: usize = 6;
+
+fn job_node(job: &Job, step: &str) -> Node {
+    let mut detail = Vec::new();
+    if let Some(environment) = &job.environment {
+        detail.push(format!("to {environment}"));
+    }
+    if job.manual {
+        detail.push("manual".to_string());
+    }
+    if let Some(image) = &job.image {
+        detail.push(image.clone());
+    }
+    if detail.is_empty() && job.stage != step {
+        detail.push(job.stage.clone());
+    }
+    let mut node = Node::new(
+        Layer::Ci,
+        job.name.clone(),
+        detail.join(" · "),
+        Target::File {
+            path: job.file.clone(),
+            line: job.line,
+        },
+    );
+    node.role = Some(job.role);
+    if job.role == Role::Deploy && job.environment.is_none() {
+        node.flag(
+            "Deploys without a declared environment: no approval gate",
+            false,
+        );
+    }
+    node
+}
+
+/// Jobs folded into one card, which opens the first of them.
+fn folded_node(jobs: &[&Job], title: String) -> Node {
+    let names: Vec<&str> = jobs.iter().map(|job| job.name.as_str()).collect();
+    let target = jobs.first().map_or(Target::None, |job| Target::File {
+        path: job.file.clone(),
+        line: job.line,
+    });
+    Node::new(Layer::Ci, title, names.join(", "), target)
+}
+
+/// What the jobs of a step without a name have in common.
+fn step_title(jobs: &[usize], pipeline: &Pipeline, column: usize) -> String {
+    let mut roles = jobs.iter().map(|&job| pipeline.jobs[job].role);
+    let first = roles.next();
+    let title = match first.filter(|first| roles.all(|role| role == *first)) {
+        Some(Role::Lint) => "Lint",
+        Some(Role::Test) => "Test",
+        Some(Role::Security) => "Security",
+        Some(Role::Build) => "Build",
+        Some(Role::SupplyChain) => "Supply chain",
+        Some(Role::Deploy) => "Deploy",
+        Some(Role::Other) | None => return format!("Step {}", column + 1),
+    };
+    title.to_string()
+}
+
+/// Draws the pipeline as it runs: one zone per step, in order, linked to the next one. Each
+/// GitHub workflow is a chain of its own. Returns the cards that build and that deploy.
+fn push_pipeline(
+    map: &mut Map,
+    ci: usize,
+    pipeline: &Pipeline,
+    checks: &[Check],
+) -> (Vec<usize>, Vec<usize>) {
+    let mut cards: Vec<Option<usize>> = vec![None; pipeline.jobs.len()];
+    let mut files: Vec<&PathBuf> = Vec::new();
+    for job in &pipeline.jobs {
+        if !files.contains(&&job.file) {
+            files.push(&job.file);
+        }
+    }
+    let by_workflow = pipeline.provider == Provider::GitHub && files.len() > 1;
+    let ships = |file: &PathBuf| {
+        pipeline.jobs.iter().any(|job| {
+            &job.file == file && matches!(job.role, Role::Build | Role::SupplyChain | Role::Deploy)
+        })
+    };
+    let chains: Vec<Option<&PathBuf>> = if by_workflow {
+        files.sort_by_key(|file| !ships(file));
+        files.iter().copied().map(Some).collect()
+    } else {
+        vec![None]
+    };
+    let mut steps: Vec<(usize, Vec<Role>)> = Vec::new();
+    for file in chains.iter().take(WORKFLOWS_SHOWN) {
+        let of_chain = |job: usize| file.is_none_or(|file| &pipeline.jobs[job].file == file);
+        let parent = match file {
+            Some(file) => {
+                let name = file.file_stem().unwrap_or_default().to_string_lossy();
+                map.zone(Layer::Ci, &name, "workflow", Some(ci))
+            }
+            None => ci,
+        };
+        let mut previous = None;
+        for (column, jobs) in pipeline.layout.iter().enumerate() {
+            let jobs: Vec<usize> = jobs.iter().copied().filter(|&job| of_chain(job)).collect();
+            if jobs.is_empty() {
+                continue;
+            }
+            let title = match pipeline.provider {
+                Provider::GitLab => pipeline.columns[column].clone(),
+                Provider::GitHub => step_title(&jobs, pipeline, column),
+            };
+            let count = match jobs.len() {
+                1 => "1 job".to_string(),
+                count => format!("{count} jobs in parallel"),
+            };
+            let step = map.zone(Layer::Ci, &title, &count, Some(parent));
+            map.nodes[step].step = true;
+            // What other cards depend on, or what is wrong, is never folded.
+            let plain = |job: usize| {
+                !matches!(
+                    pipeline.jobs[job].role,
+                    Role::Build | Role::SupplyChain | Role::Deploy
+                )
+            };
+            let mut room =
+                JOBS_SHOWN.saturating_sub(jobs.iter().filter(|&&job| !plain(job)).count());
+            if jobs.iter().filter(|&&job| plain(job)).count() == room + 1 {
+                // A card that stands for a single job would take the same place.
+                room += 1;
+            }
+            let mut folded = Vec::new();
+            for &index in &jobs {
+                let job = &pipeline.jobs[index];
+                if plain(index) {
+                    if room == 0 {
+                        folded.push(job);
+                        continue;
+                    }
+                    room -= 1;
+                }
+                cards[index] = Some(map.push_in(step, job_node(job, &title)));
+            }
+            if !folded.is_empty() {
+                let title = format!("{} more jobs", folded.len());
+                map.push_in(step, folded_node(&folded, title));
+            }
+            if let Some(previous) = previous.replace(step) {
+                map.link(previous, step);
+            }
+            let roles = jobs.iter().map(|&job| pipeline.jobs[job].role).collect();
+            steps.push((step, roles));
+        }
+    }
+    let hidden = chains.get(WORKFLOWS_SHOWN..).unwrap_or_default();
+    if !hidden.is_empty() {
+        let jobs: Vec<&Job> = pipeline
+            .jobs
+            .iter()
+            .filter(|job| hidden.contains(&Some(&job.file)))
+            .collect();
+        map.push_in(
+            ci,
+            folded_node(&jobs, format!("{} more workflows", hidden.len())),
+        );
+    }
+    for &(from, to) in &pipeline.edges {
+        if let (Some(from), Some(to)) = (cards[from], cards[to]) {
+            map.link(from, to);
+        }
+    }
+
+    // What the DevSecOps audit misses goes in the step that does the same kind of work.
+    let mut missing_step = None;
+    for check in checks.iter().filter(|check| !check.passed) {
+        let mut ghost = Node::ghost(
+            Layer::Ci,
+            check.label,
+            "The DevSecOps audit of the pipeline expects it.",
+        );
+        ghost.role = check.missing_role;
+        let step = steps
+            .iter()
+            .find(|(_, roles)| check.missing_role.is_some_and(|role| roles.contains(&role)))
+            .map(|(step, _)| *step);
+        let step = step.unwrap_or_else(|| {
+            *missing_step.get_or_insert_with(|| {
+                let zone = map.zone(Layer::Ci, "To add", "no step does it", Some(ci));
+                map.nodes[zone].step = !by_workflow;
+                zone
+            })
+        });
+        map.push_in(step, ghost);
+    }
+
+    let with_role = |wanted: &[Role]| -> Vec<usize> {
+        pipeline
+            .jobs
+            .iter()
+            .zip(&cards)
+            .filter(|(job, _)| wanted.contains(&job.role))
+            .filter_map(|(_, card)| *card)
+            .collect()
+    };
+    (
+        with_role(&[Role::Build, Role::SupplyChain]),
+        with_role(&[Role::Deploy]),
+    )
+}
+
+/// A namespace drawn as what a request goes through: ingresses, services, workloads, volumes.
+/// The services and claims are kept as `(index in the network, card)`.
+struct Namespace {
+    name: String,
+    apps: usize,
+    services: Vec<(usize, usize)>,
+    claims: Vec<(usize, usize)>,
+}
+
+impl Namespace {
+    fn new(
+        map: &mut Map,
+        cluster: Option<usize>,
+        name: &str,
+        network: &Network,
+        workloads: &[Workload],
+    ) -> Self {
+        let zone = map.zone(Layer::Runtime, name, "namespace", cluster);
+        // In the order of the workloads they lead to, so that the links do not cross.
+        let first = |leads: &dyn Fn(&Workload) -> bool| workloads.iter().position(leads);
+        let mut services: Vec<(usize, usize)> = network
+            .services
+            .iter()
+            .enumerate()
+            .filter(|(_, service)| service.namespace == name)
+            .filter_map(|(index, service)| {
+                let workload = first(&|workload| service.leads_to(workload));
+                let broken = !service.selector.is_empty() && service.answers == Some(false);
+                match workload {
+                    Some(workload) => Some((workload, index)),
+                    None => broken.then_some((usize::MAX, index)),
+                }
+            })
+            .collect();
+        services.sort();
+        let mut claims: Vec<(usize, usize)> = network
+            .claims
+            .iter()
+            .enumerate()
+            .filter_map(|(index, claim)| {
+                Some((first(&|workload| claim.is_mounted_by(workload))?, index))
+            })
+            .collect();
+        claims.sort();
+        let shown = |service: &String| {
+            services
+                .iter()
+                .position(|(_, index)| network.services[*index].name == *service)
+        };
+        let exists = |service: &String| {
+            network
+                .services
+                .iter()
+                .any(|known| known.namespace == name && known.name == *service)
+        };
+        let mut ingresses: Vec<(usize, usize)> = network
+            .ingresses
+            .iter()
+            .enumerate()
+            .filter(|(_, ingress)| ingress.namespace == name)
+            .filter_map(|(index, ingress)| {
+                let service = ingress.services.iter().find_map(shown);
+                let broken = !ingress.services.iter().all(exists);
+                match service {
+                    Some(service) => Some((service, index)),
+                    None => broken.then_some((usize::MAX, index)),
+                }
+            })
+            .collect();
+        ingresses.sort();
+
+        let mut namespace = Self {
+            name: name.to_string(),
+            apps: zone,
+            services: Vec::new(),
+            claims: Vec::new(),
+        };
+        if services.is_empty() && ingresses.is_empty() && claims.is_empty() {
+            return namespace;
+        }
+        let step = |map: &mut Map, title: &str| {
+            let step = map.zone(Layer::Runtime, title, "", Some(zone));
+            map.nodes[step].step = true;
+            step
+        };
+        let object = |title: &str, detail: String, kind: &str| {
+            Node::new(
+                Layer::Runtime,
+                title,
+                detail,
+                Target::ClusterObject {
+                    namespace: name.to_string(),
+                    resource: format!("{kind}/{title}"),
+                },
+            )
+        };
+        let entry = (!ingresses.is_empty()).then(|| step(map, "Entry"));
+        let service_step = (!services.is_empty()).then(|| step(map, "Services"));
+        namespace.apps = step(map, "Apps");
+        let storage = (!claims.is_empty()).then(|| step(map, "Volumes"));
+
+        for (_, index) in services {
+            let service = &network.services[index];
+            let ports: Vec<String> = service.ports.iter().map(u64::to_string).collect();
+            let kind = if service.kind.is_empty() {
+                "service"
+            } else {
+                &service.kind
+            };
+            let mut detail = kind.to_string();
+            if !ports.is_empty() {
+                detail.push_str(&format!(" · port {}", ports.join(", ")));
+            }
+            let mut node = object(&service.name, detail, "service");
+            if service.answers == Some(false) {
+                node.flag("No ready pod answers behind it", true);
+            }
+            if let Some(step) = service_step {
+                namespace.services.push((index, map.push_in(step, node)));
+            }
+        }
+        for (_, index) in ingresses {
+            let ingress = &network.ingresses[index];
+            let mut node = object(&ingress.name, ingress.hosts.join(", "), "ingress");
+            for missing in ingress.services.iter().filter(|service| !exists(service)) {
+                node.flag(
+                    format!("Sends to the service {missing}, which does not exist"),
+                    true,
+                );
+            }
+            let Some(step) = entry else { continue };
+            let card = map.push_in(step, node);
+            for (service, service_card) in &namespace.services {
+                if ingress.services.contains(&network.services[*service].name) {
+                    map.link(card, *service_card);
+                }
+            }
+        }
+        for (_, index) in claims {
+            let claim = &network.claims[index];
+            let detail: Vec<&str> = [claim.size.as_str(), claim.class.as_str()]
+                .into_iter()
+                .filter(|text| !text.is_empty())
+                .collect();
+            let mut node = object(&claim.name, detail.join(" · "), "persistentvolumeclaim");
+            match claim.phase.as_str() {
+                "Bound" | "" => {}
+                "Lost" => node.flag("Its volume is lost", true),
+                phase => node.flag(format!("{phase}: no volume is attached yet"), true),
+            }
+            if let Some(step) = storage {
+                namespace.claims.push((index, map.push_in(step, node)));
+            }
+        }
+        namespace
+    }
+}
+
 pub fn build(input: Input) -> Map {
     let mut map = Map::default();
     let source = input
@@ -554,42 +977,10 @@ pub fn build(input: Input) -> Map {
     // Code & CI: one card per job, ghosts for what the DevSecOps audit misses.
     let mut build_jobs = Vec::new();
     let mut deploy_jobs = Vec::new();
-    let ci = map.zone(Layer::Ci, "Pipeline", "runs on every push", None);
+    let ci = map.zone(Layer::Ci, "Pipeline", "step by step", None);
     match &input.pipeline {
         Some((pipeline, checks)) => {
-            for job in &pipeline.jobs {
-                let mut node = Node::new(
-                    Layer::Ci,
-                    job.name.clone(),
-                    job.stage.clone(),
-                    Target::File {
-                        path: job.file.clone(),
-                        line: job.line,
-                    },
-                );
-                node.role = Some(job.role);
-                if job.role == Role::Deploy && job.environment.is_none() {
-                    node.flag(
-                        "Deploys without a declared environment: no approval gate",
-                        false,
-                    );
-                }
-                let index = map.push_in(ci, node);
-                match job.role {
-                    Role::Build | Role::SupplyChain => build_jobs.push(index),
-                    Role::Deploy => deploy_jobs.push(index),
-                    _ => {}
-                }
-            }
-            for check in checks.iter().filter(|check| !check.passed) {
-                let mut ghost = Node::ghost(
-                    Layer::Ci,
-                    check.label,
-                    "The DevSecOps audit of the pipeline expects it.",
-                );
-                ghost.role = check.missing_role;
-                map.push_in(ci, ghost);
-            }
+            (build_jobs, deploy_jobs) = push_pipeline(&mut map, ci, pipeline, checks);
         }
         None => {
             map.push_in(
@@ -943,12 +1334,52 @@ pub fn build(input: Input) -> Map {
         .then(|| map.zone(Layer::Runtime, "This computer", "containers", None));
     let cluster = (!input.workloads.is_empty() || !input.releases.is_empty())
         .then(|| map.zone(Layer::Runtime, "Kubernetes", "current context", None));
-    let mut namespaces: Vec<(String, usize)> = Vec::new();
+    let volumes: BTreeSet<&str> = input
+        .container_links
+        .iter()
+        // Those of containers left out of the map stay out too.
+        .filter(|(name, ..)| {
+            input
+                .containers
+                .iter()
+                .any(|container| container.0 == *name)
+        })
+        .flat_map(|(_, volumes, _)| volumes)
+        .map(String::as_str)
+        .collect();
+    // With volumes, the containers are the first of two steps.
+    let (containers_zone, volumes_zone) = match computer.filter(|_| !volumes.is_empty()) {
+        Some(zone) => {
+            let step = |map: &mut Map, title: &str| {
+                let step = map.zone(Layer::Runtime, title, "", Some(zone));
+                map.nodes[step].step = true;
+                step
+            };
+            (
+                Some(step(&mut map, "Containers")),
+                Some(step(&mut map, "Volumes")),
+            )
+        }
+        None => (computer, None),
+    };
+    let mut volume_cards: BTreeMap<&str, usize> = BTreeMap::new();
+    for volume in &volumes {
+        if let Some(zone) = volumes_zone {
+            let node = Node::new(Layer::Runtime, *volume, "volume", Target::None);
+            volume_cards.insert(*volume, map.push_in(zone, node));
+        }
+    }
     for (name, state, status, image) in &input.containers {
+        let links = input.container_links.iter().find(|link| link.0 == *name);
+        let networks = links
+            .map(|(_, _, networks)| networks.join(", "))
+            .filter(|networks| !networks.is_empty())
+            .map(|networks| format!(" · on {networks}"))
+            .unwrap_or_default();
         let mut node = Node::new(
             Layer::Runtime,
             name.clone(),
-            format!("container · {image}"),
+            format!("container · {image}{networks}"),
             Target::Container { name: name.clone() },
         );
         if state == "exited" || state == "created" {
@@ -958,10 +1389,15 @@ pub fn build(input: Input) -> Map {
         } else if state == "restarting" {
             node.flag("Restarts in a loop", true);
         }
-        let index = match computer {
+        let index = match containers_zone {
             Some(zone) => map.push_in(zone, node),
             None => map.push(node),
         };
+        for volume in links.iter().flat_map(|(_, volumes, _)| volumes) {
+            if let Some(card) = volume_cards.get(volume.as_str()) {
+                map.link(index, *card);
+            }
+        }
         runtime_images.push(image.clone());
         if let Some(image_node) = project_image
             && image_matches(image)
@@ -969,23 +1405,23 @@ pub fn build(input: Input) -> Map {
             map.link(image_node, index);
         }
     }
+    let network = input.network.clone().unwrap_or_default();
+    let mut namespaces: Vec<Namespace> = Vec::new();
     for workload in &input.workloads {
-        let namespace = match namespaces
+        let known = namespaces
             .iter()
-            .find(|(name, _)| name.as_str() == workload.namespace.as_ref() as &str)
-        {
-            Some((_, zone)) => *zone,
-            None => {
-                let zone = map.zone(
-                    Layer::Runtime,
-                    workload.namespace.as_ref(),
-                    "namespace",
-                    cluster,
-                );
-                namespaces.push((workload.namespace.to_string(), zone));
-                zone
-            }
-        };
+            .position(|namespace| namespace.name == workload.namespace.as_ref() as &str);
+        let position = known.unwrap_or_else(|| {
+            namespaces.push(Namespace::new(
+                &mut map,
+                cluster,
+                workload.namespace.as_ref(),
+                &network,
+                &input.workloads,
+            ));
+            namespaces.len() - 1
+        });
+        let namespace = &namespaces[position];
         let mut node = Node::new(
             Layer::Runtime,
             workload.name.to_string(),
@@ -1009,7 +1445,17 @@ pub fn build(input: Input) -> Map {
                 false,
             );
         }
-        let index = map.push_in(namespace, node);
+        let index = map.push_in(namespace.apps, node);
+        for (service, card) in &namespace.services {
+            if network.services[*service].leads_to(workload) {
+                map.link(*card, index);
+            }
+        }
+        for (claim, card) in &namespace.claims {
+            if network.claims[*claim].is_mounted_by(workload) {
+                map.link(index, *card);
+            }
+        }
         if let Some(image) = &workload.image {
             runtime_images.push(image.clone());
             if let Some(image_node) = project_image
@@ -1101,11 +1547,7 @@ pub fn build(input: Input) -> Map {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        ansible::parse_inventory,
-        pipeline::{Job, Provider},
-        probes::WorkloadKind,
-    };
+    use crate::{ansible::parse_inventory, probes::WorkloadKind};
 
     fn job(name: &str, role: Role) -> Job {
         Job {
@@ -1189,6 +1631,8 @@ mod tests {
                 ],
             )),
             workloads: vec![Workload {
+                labels: Default::default(),
+                claims: Vec::new(),
                 kind: WorkloadKind::Deployment,
                 namespace: "default".into(),
                 name: "api".into(),
@@ -1200,6 +1644,8 @@ mod tests {
                 created: None,
                 release: None,
             }],
+            network: None,
+            container_links: Vec::new(),
             releases: vec![release("shop", "shop-0.1.0", "failed")],
             charts: Vec::new(),
             chart_images: Vec::new(),
@@ -1387,6 +1833,106 @@ mod tests {
             offset_to_focus(&rects[1..], &[true], (60., 30.)),
             (-1000., -600.)
         );
+    }
+
+    #[test]
+    fn a_pipeline_is_a_chain_of_steps_from_left_to_right() {
+        let mut jobs: Vec<Job> = (0..7)
+            .map(|index| job(&format!("test {index}"), Role::Test))
+            .collect();
+        jobs.push(job("image", Role::Build));
+        let pipeline = Pipeline {
+            provider: Provider::GitLab,
+            columns: vec!["test".into(), "build".into()],
+            layout: vec![(0..7).collect(), vec![7]],
+            jobs,
+            edges: vec![(0, 7)],
+            source: String::new(),
+        };
+        let map = build(Input {
+            pipeline: Some((pipeline, Vec::new())),
+            ..Input::default()
+        })
+        .view(true, true);
+        let find = |title: &str| {
+            map.nodes
+                .iter()
+                .position(|node| node.title == title)
+                .unwrap_or_else(|| panic!("no {title}"))
+        };
+        let (test, build) = (find("test"), find("build"));
+        assert!(map.edges.contains(&(test, build)));
+        assert!(map.edges.contains(&(find("test 0"), find("image"))));
+        // Four jobs stay, the three others are one card.
+        assert_eq!(
+            map.nodes[find("3 more jobs")].detail,
+            "test 4, test 5, test 6"
+        );
+
+        let (rects, ..) = map.layout(Metrics {
+            card_w: 200.,
+            card_h: 70.,
+            gap: 10.,
+            header: 30.,
+            zone_gap: 20.,
+            row_gap: 100.,
+            padding: 20.,
+            arc_room: 50.,
+            columns: 2,
+        });
+        assert_eq!(rects[test].y, rects[build].y);
+        assert!(rects[build].x > rects[test].x + rects[test].w);
+        assert_eq!(rects[find("test 0")].x, rects[find("test 1")].x);
+    }
+
+    #[test]
+    fn a_namespace_shows_the_way_from_the_ingress_to_the_volume() {
+        let mut input = input();
+        input.workloads[0].labels = [("app".to_string(), "api".to_string())].into();
+        input.workloads[0].claims = vec!["data-api-*".into()];
+        input.network = crate::kube_network::parse(crate::kube_network::tests::NETWORK).ok();
+        let map = build(input);
+        let card = |resource: &str| {
+            map.nodes
+                .iter()
+                .position(|node| match &node.target {
+                    Target::Workload { resource: own, .. }
+                    | Target::ClusterObject { resource: own, .. } => own == resource,
+                    _ => false,
+                })
+                .unwrap_or_else(|| panic!("no {resource}"))
+        };
+        let service = card("service/api");
+        let workload = card("deployment/api");
+        let volume = card("persistentvolumeclaim/data-api-0");
+        assert!(map.edges.contains(&(card("ingress/web"), service)));
+        assert!(map.edges.contains(&(service, workload)));
+        assert!(map.edges.contains(&(workload, volume)));
+        assert_eq!(
+            map.nodes[card("ingress/web")].reasons,
+            ["Sends to the service missing, which does not exist"]
+        );
+        assert_eq!(
+            map.nodes[card("service/idle")].reasons,
+            ["No ready pod answers behind it"]
+        );
+        // Neither another namespace nor a claim that no workload mounts.
+        assert!(!map.nodes.iter().any(|node| node.title == "other"));
+        assert!(!map.nodes.iter().any(|node| node.title == "data-api-old"));
+    }
+
+    #[test]
+    fn containers_lead_to_their_volumes() {
+        let mut input = input();
+        input.container_links = vec![(
+            "shop-web".into(),
+            vec!["uploads".into()],
+            vec!["front".into()],
+        )];
+        let map = build(input);
+        let (container, node) = find(&map, "shop-web");
+        assert!(node.detail.ends_with("on front"));
+        assert!(map.edges.contains(&(container, find(&map, "uploads").0)));
     }
 
     #[test]

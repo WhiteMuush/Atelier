@@ -481,6 +481,8 @@ mod tests {
             state: state.to_string(),
             status: String::new(),
             image: String::new(),
+            mounts: Vec::new(),
+            networks: Vec::new(),
         }
     }
 
@@ -589,6 +591,8 @@ mod tests {
 
     fn workload(namespace: &str, name: &str, ready: u32, desired: u32) -> Workload {
         Workload {
+            labels: Default::default(),
+            claims: Vec::new(),
             kind: WorkloadKind::Deployment,
             namespace: namespace.to_string().into(),
             name: name.to_string().into(),
@@ -609,6 +613,7 @@ mod tests {
                 contexts: Vec::new(),
                 namespace: "default".into(),
                 workloads,
+                network: None,
             })),
             ..Snapshot::default()
         }

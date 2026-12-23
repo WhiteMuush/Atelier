@@ -26,7 +26,7 @@ pub fn offset_after(
     )
 }
 
-pub const MIN_ZOOM: f32 = 0.5;
+pub const MIN_ZOOM: f32 = 0.2;
 pub const MAX_ZOOM: f32 = 2.5;
 const ZOOM_STEP: f32 = 1.1;
 /// Travel of a touchpad that counts as one notch of a wheel.

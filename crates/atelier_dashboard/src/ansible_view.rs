@@ -13,10 +13,11 @@ use crate::{
     DashboardPanel,
     actions::{menu_button, panel_entry},
     ansible::{self, HostRecap, Inventory, LintFinding},
+    ansible_project::{self, Command},
     form::Field,
     group_heading, message, namespace_heading,
     probes::{self, Ansible},
-    row,
+    production, row,
 };
 
 /// A playbook run with the recap waits for the whole play, which can be long.
@@ -43,6 +44,9 @@ struct Target {
     inventory_arg: Option<String>,
     /// The name to type before acting, when the target holds production hosts.
     production: Option<String>,
+    program: String,
+    /// Ansible asks for the vault password, which takes a terminal.
+    ask_vault: bool,
 }
 
 impl DashboardPanel {
@@ -78,6 +82,8 @@ impl DashboardPanel {
             rows.push(message(busy.clone()));
         }
         rows.extend(self.render_ansible_run(cx));
+        rows.extend(self.render_missing(ansible, cx));
+        rows.extend(self.render_commands(ansible, cx));
         rows.extend(self.render_playbooks(ansible, inventory, cx));
         match &ansible.inventory {
             Err(error) => {
@@ -182,6 +188,119 @@ impl DashboardPanel {
         rows
     }
 
+    fn render_missing(&self, ansible: &Ansible, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let project = &ansible.project;
+        if project.missing.is_empty() {
+            return Vec::new();
+        }
+        let mut rows = vec![namespace_heading("Install first".into())];
+        for (index, missing) in project.missing.iter().enumerate() {
+            rows.push(
+                row(
+                    format!("ansible-missing-{index}"),
+                    Some(Color::Warning),
+                    missing.clone(),
+                    "missing",
+                )
+                .into_any_element(),
+            );
+        }
+        if let Some(setup) = project.setup.clone() {
+            rows.push(
+                row("ansible-setup", None, setup.clone(), "installs it")
+                    .on_click(cx.listener(move |panel, _, window, cx| {
+                        panel.run_in_terminal(setup.clone(), window, cx)
+                    }))
+                    .into_any_element(),
+            );
+        }
+        rows
+    }
+
+    fn render_commands(&self, ansible: &Ansible, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let commands = &ansible.project.commands;
+        if commands.is_empty() {
+            return Vec::new();
+        }
+        let mut rows = vec![namespace_heading("Commands of the project".into())];
+        for (index, command) in commands.iter().enumerate() {
+            let mut detail = Vec::new();
+            if command.dry_run {
+                detail.push("dry run".to_string());
+            }
+            if !command.after.is_empty() {
+                detail.push(format!("after {}", command.after.join(", ")));
+            }
+            if !command.detail.is_empty() {
+                detail.push(command.detail.clone());
+            }
+            let command = command.clone();
+            rows.push(
+                row(
+                    format!("ansible-command-{index}"),
+                    None,
+                    command.line.clone(),
+                    detail.join(" · "),
+                )
+                .on_click(cx.listener(move |panel, _, window, cx| {
+                    panel.ansible_project_command(command.clone(), window, cx)
+                }))
+                .into_any_element(),
+            );
+        }
+        rows
+    }
+
+    /// Asks for the values the command needs, then for a confirmation when it changes hosts.
+    fn ansible_project_command(
+        &mut self,
+        command: Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if command.variables.is_empty() {
+            let line = command.line.clone();
+            if command.dry_run {
+                return self.run_in_terminal(line, window, cx);
+            }
+            let production = command.production.unwrap_or_default();
+            return self.confirm_then(
+                &production,
+                "Run this command of the project?",
+                line.clone(),
+                move |panel, window, cx| panel.run_in_terminal(line, window, cx),
+                window,
+                cx,
+            );
+        }
+        let fields = command
+            .variables
+            .iter()
+            .map(|name| Field {
+                label: name.clone().into(),
+                value: String::new(),
+            })
+            .collect();
+        let preview = command.clone();
+        self.open_form(
+            "Values this command needs",
+            fields,
+            move |values| match ansible_project::command_line(&preview, values) {
+                Ok(line) => line,
+                Err(error) => format!("{error:#}"),
+            },
+            command.production.clone(),
+            "Run",
+            move |panel, values, window, cx| match ansible_project::command_line(&command, &values)
+            {
+                Ok(line) => panel.run_in_terminal(line, window, cx),
+                Err(error) => panel.ansible_error(error, cx),
+            },
+            window,
+            cx,
+        );
+    }
+
     fn render_playbooks(
         &self,
         ansible: &Ansible,
@@ -193,7 +312,14 @@ impl DashboardPanel {
         }
         let target = Target {
             inventory_arg: ansible.inventory_arg.clone(),
-            production: inventory.and_then(|inventory| inventory.production_target("all")),
+            production: inventory
+                .and_then(|inventory| inventory.production_target("all"))
+                .or_else(|| {
+                    let inventory = ansible.inventory_arg.clone()?;
+                    production::is_production(&inventory).then_some(inventory)
+                }),
+            program: ansible.project.playbook_program.clone(),
+            ask_vault: ansible.project.ask_vault,
         };
         let mut rows = vec![namespace_heading(
             format!("Playbooks ({})", ansible.playbooks.len()).into(),
@@ -254,15 +380,26 @@ impl DashboardPanel {
                         )
                     }))
                 });
+            let launchers: Vec<&str> = ansible
+                .project
+                .commands
+                .iter()
+                .filter(|command| command.playbooks.contains(playbook))
+                .map(|command| command.line.as_str())
+                .collect();
+            let detail = if !launchers.is_empty() {
+                format!("run by {}", launchers.join(", "))
+            } else if ansible.project.missing.is_empty() {
+                "playbook".to_string()
+            } else {
+                "needs the installation above".to_string()
+            };
+            // On its own, a playbook the project prepares would fail or prove nothing.
+            let direct = launchers.is_empty() && ansible.project.missing.is_empty();
             rows.push(
-                row(
-                    format!("playbook-{index}"),
-                    None,
-                    playbook.clone(),
-                    "playbook",
-                )
-                .end_slot_on_hover(menu)
-                .into_any_element(),
+                row(format!("playbook-{index}"), None, playbook.clone(), detail)
+                    .when(direct, |row| row.end_slot_on_hover(menu))
+                    .into_any_element(),
             );
         }
         rows
@@ -287,7 +424,12 @@ impl DashboardPanel {
             for host in hosts {
                 let target = Target {
                     inventory_arg: ansible.inventory_arg.clone(),
-                    production: inventory.production_target(host),
+                    production: inventory.production_target(host).or_else(|| {
+                        let inventory = ansible.inventory_arg.clone()?;
+                        production::is_production(&inventory).then_some(inventory)
+                    }),
+                    program: ansible.project.playbook_program.clone(),
+                    ask_vault: ansible.project.ask_vault,
                 };
                 let card = inventory.card(host);
                 let ssh = inventory.ssh_command(host);
@@ -411,7 +553,7 @@ impl DashboardPanel {
         self.open_form(
             "Run a shell command with Ansible",
             vec![Field {
-                label: "Command",
+                label: "Command".into(),
                 value: String::new(),
             }],
             move |values| match ansible::shell_args(
@@ -453,7 +595,10 @@ impl DashboardPanel {
                 Err(error) => return self.ansible_error(error, cx),
             };
         args.extend(extra.iter().map(|arg| arg.to_string()));
-        let command = ansible::shell_line("ansible-playbook", &args);
+        if target.ask_vault {
+            args.push("--ask-vault-pass".into());
+        }
+        let command = ansible::shell_line(&target.program, &args);
         let dry_run = extra.contains(&"--check");
         match target.production {
             Some(name) if !dry_run => self.confirm_then(
@@ -476,7 +621,7 @@ impl DashboardPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let args = match ansible::playbook_args(
+        let mut args = match ansible::playbook_args(
             &playbook,
             limit.as_deref(),
             target.inventory_arg.as_deref(),
@@ -484,27 +629,30 @@ impl DashboardPanel {
             Ok(args) => args,
             Err(error) => return self.ansible_error(error, cx),
         };
-        let command = ansible::shell_line("ansible-playbook", &args);
+        if target.ask_vault {
+            args.push("--ask-vault-pass".into());
+        }
+        let command = ansible::shell_line(&target.program, &args);
         let title = match &limit {
             Some(limit) => format!("{playbook} on {limit}"),
             None => playbook,
         };
-        let run = move |panel: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
-            panel.ansible_run_in_background(title, args, cx)
+        let production = target.production.clone().unwrap_or_default();
+        let command_in_terminal = command.clone();
+        let run = move |panel: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            if target.ask_vault {
+                panel.run_in_terminal(command_in_terminal, window, cx)
+            } else {
+                panel.ansible_run_in_background(title, target.program, args, cx)
+            }
         };
-        self.confirm_then(
-            target.production.as_deref().unwrap_or_default(),
-            "Run this playbook?",
-            command,
-            run,
-            window,
-            cx,
-        );
+        self.confirm_then(&production, "Run this playbook?", command, run, window, cx);
     }
 
     fn ansible_run_in_background(
         &mut self,
         title: String,
+        program: String,
         args: Vec<String>,
         cx: &mut Context<Self>,
     ) {
@@ -518,8 +666,7 @@ impl DashboardPanel {
             let view_root = root.clone();
             let output = cx
                 .background_spawn(async move {
-                    probes::run_output(&executor, &root, "ansible-playbook", &args, RUN_TIMEOUT)
-                        .await
+                    probes::run_output(&executor, &root, &program, &args, RUN_TIMEOUT).await
                 })
                 .await;
             this.update(cx, |panel, cx| {

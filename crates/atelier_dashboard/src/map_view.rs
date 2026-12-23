@@ -22,7 +22,7 @@ use workspace::{ModalView, OpenOptions, Workspace};
 use crate::{
     DevOpsState, Tool, agent,
     agent_map_view::AgentMap,
-    ansible, commands,
+    ansible, ansible_project, commands,
     map::{self, Input, Layer, Map, Node, Status, Target},
     map_scope::{self, Scope},
     motion,
@@ -38,12 +38,16 @@ const METRICS: map::Metrics = map::Metrics {
     card_h: 74.,
     gap: 14.,
     header: 34.,
-    zone_gap: 28.,
+    zone_gap: 48.,
     row_gap: 110.,
     padding: 28.,
     arc_room: 64.,
     columns: 3,
 };
+/// Under this zoom the cards only show their name.
+const FAR: f32 = 0.6;
+/// The names stop shrinking here, to stay readable.
+const FAR_TEXT: f32 = 0.55;
 /// Seconds one card takes to spring into place.
 const ENTER: f32 = 0.64;
 
@@ -57,6 +61,8 @@ pub struct MapModal {
     engine: &'static str,
     inventory: Option<ansible::Inventory>,
     inventory_arg: Option<String>,
+    /// How the project itself runs its playbooks.
+    ansible_project: ansible_project::Project,
     opened: Instant,
     selected: Vec<usize>,
     hovered: Option<usize>,
@@ -75,6 +81,12 @@ pub struct MapModal {
     /// The map shows the AI sessions instead of the project. Remembered for each project.
     showing_agents: bool,
     zoom: f32,
+    /// How many cards wide the zones are, chosen to fill the view.
+    columns: usize,
+    /// The whole map stays in view until the user moves or zooms.
+    fitting: bool,
+    /// The number of cards and the view it was last fitted for.
+    fitted: Option<(usize, gpui::Size<Pixels>)>,
     /// The tool the map was opened from: its cards stand out until "Whole chain".
     tool: Option<Tool>,
     /// The view still has to move to the cards of `tool`.
@@ -149,6 +161,19 @@ fn collect(root: &Path, snapshot: Option<&Snapshot>) -> Input {
                 )
             })
             .collect();
+        input.container_links = docker
+            .containers
+            .iter()
+            .map(|container| {
+                // A path is a folder of the computer, not a volume.
+                let volumes = container.mounts.iter().filter(|name| !name.contains('/'));
+                (
+                    container.name.clone(),
+                    volumes.cloned().collect(),
+                    container.networks.clone(),
+                )
+            })
+            .collect();
         if let Ok(images) = &docker.images {
             input.dangling_images = images
                 .iter()
@@ -183,6 +208,7 @@ fn collect(root: &Path, snapshot: Option<&Snapshot>) -> Input {
         && let Ok(workloads) = &kubernetes.workloads
     {
         input.workloads = workloads.clone();
+        input.network = kubernetes.network.clone();
     }
     if let Some(Ok(helm)) = &snapshot.helm
         && let Ok(releases) = &helm.releases
@@ -206,6 +232,11 @@ fn node_icon(node: &Node) -> IconName {
         (Target::Machine { .. }, _) => IconName::Server,
         (Target::Container { .. }, _) | (Target::DanglingImages, _) => IconName::Box,
         (Target::Workload { .. }, _) => IconName::Server,
+        (Target::ClusterObject { resource, .. }, _) => match resource.split('/').next() {
+            Some("ingress") => IconName::Public,
+            Some("persistentvolumeclaim") => IconName::Archive,
+            _ => IconName::Link,
+        },
         (Target::Release { .. }, _) => IconName::Blocks,
         (Target::Playbook { .. }, _) => IconName::ListTree,
         (Target::Resource { .. }, _) => IconName::FileCode,
@@ -284,6 +315,7 @@ impl MapModal {
             engine: "docker",
             inventory: None,
             inventory_arg: None,
+            ansible_project: Default::default(),
             opened: Instant::now(),
             selected: Vec::new(),
             hovered: None,
@@ -297,6 +329,9 @@ impl MapModal {
             agents: None,
             showing_agents: false,
             zoom: 1.,
+            columns: METRICS.columns,
+            fitting: tool.is_none(),
+            fitted: None,
             tool,
             centering: tool.is_some(),
             complete: false,
@@ -368,6 +403,7 @@ impl MapModal {
             if let Some(Ok(ansible)) = &snapshot.ansible {
                 self.inventory = ansible.inventory.as_ref().ok().cloned();
                 self.inventory_arg = ansible.inventory_arg.clone();
+                self.ansible_project = ansible.project.clone();
             }
         }
         let root = self.root.clone();
@@ -521,6 +557,24 @@ impl MapModal {
     }
 
     /// Runs `command` in a terminal, after a warning when it touches production hosts.
+    /// A playbook the project prepares, or that misses something, would fail on its own.
+    fn runs_directly(&self, playbook: &str) -> bool {
+        let project = &self.ansible_project;
+        project.missing.is_empty()
+            && !project
+                .commands
+                .iter()
+                .any(|command| command.playbooks.iter().any(|used| used == playbook))
+    }
+
+    fn playbook_line(&self, args: &[String]) -> String {
+        let mut line = ansible::shell_line(&self.ansible_project.playbook_program, args);
+        if self.ansible_project.ask_vault {
+            line.push_str(" --ask-vault-pass");
+        }
+        line
+    }
+
     fn guarded_terminal(
         &mut self,
         production: Option<String>,
@@ -658,6 +712,41 @@ impl MapModal {
         )
     }
 
+    fn metrics(&self) -> map::Metrics {
+        map::Metrics {
+            columns: self.columns,
+            ..METRICS
+        }
+        .scaled(self.zoom)
+    }
+
+    /// Shows the whole map at once, as large as the view allows.
+    fn fit(&mut self) {
+        let Some(map) = self.map.as_ref().filter(|_| self.fitting) else {
+            return;
+        };
+        let view = self.scroll.bounds().size;
+        let key = (map.nodes.len(), view);
+        if view.width <= px(0.) || map.nodes.is_empty() || self.fitted == Some(key) {
+            return;
+        }
+        let zoom_with = |columns: usize| {
+            let (_, width, height) = map.layout(map::Metrics { columns, ..METRICS });
+            (f32::from(view.width) / width).min(f32::from(view.height) / height)
+        };
+        let mut best = (0., METRICS.columns);
+        for columns in 1..=8 {
+            let zoom = zoom_with(columns);
+            if zoom > best.0 {
+                best = (zoom, columns);
+            }
+        }
+        self.zoom = best.0.clamp(pan::MIN_ZOOM, 1.);
+        self.columns = best.1;
+        self.fitted = Some(key);
+        self.scroll.set_offset(Point::default());
+    }
+
     /// Scrolls to the cards of the tool once, when both the cards and the size of the view are known.
     fn center_on_tool(&mut self) {
         let (Some(tool), Some(map)) = (self.tool, &self.map) else {
@@ -669,7 +758,7 @@ impl MapModal {
         }
         self.centering = false;
         if let Some(focus) = map.focus(tool) {
-            let (rects, ..) = map.layout(METRICS.scaled(self.zoom));
+            let (rects, ..) = map.layout(self.metrics());
             let view = (f32::from(view.width), f32::from(view.height));
             let (x, y) = map::offset_to_focus(&rects, &focus, view);
             self.scroll.set_offset(point(px(x), px(y)));
@@ -686,6 +775,7 @@ impl MapModal {
         if zoom == self.zoom {
             return;
         }
+        self.fitting = false;
         let cursor = event.position - self.scroll.bounds().origin;
         let ratio = zoom / self.zoom;
         self.scroll
@@ -738,7 +828,8 @@ impl MapModal {
     }
 
     fn render_map(&self, map: &Map, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let (rects, width, height) = map.layout(METRICS.scaled(self.zoom));
+        let (rects, width, height) = map.layout(self.metrics());
+        let far = self.zoom < FAR;
         let elapsed = self.opened.elapsed().as_secs_f32();
         window.request_animation_frame();
         let colors = cx.theme().colors();
@@ -790,6 +881,20 @@ impl MapModal {
             (position as f32 + 1.) / (sorted.len() as f32 + 1.)
         };
         type Curve = (Point<Pixels>, Point<Pixels>, Point<Pixels>, Point<Pixels>);
+        // From left to right, `down` from the top of each side.
+        let across = |from: map::Rect, to: map::Rect, down: f32| -> Curve {
+            let start = point(px(from.x + from.w), px(from.y + down.min(from.h)));
+            let end = point(px(to.x), px(to.y + down.min(to.h)));
+            let bend = px((to.x - from.x - from.w).max(0.) * 0.5);
+            (
+                start,
+                start + point(bend, px(0.)),
+                end - point(bend, px(0.)),
+                end,
+            )
+        };
+        let header_middle = METRICS.header * self.zoom * 0.5;
+        let next_to = METRICS.zone_gap * self.zoom * 1.7;
         let curve_between = |from: map::Rect, to: map::Rect, out_at: f32, in_at: f32| -> Curve {
             if to.y >= from.y + from.h {
                 let (start, end) = (corner(from, out_at, 1.), corner(to, in_at, 0.));
@@ -809,9 +914,14 @@ impl MapModal {
                     end + point(px(0.), bend),
                     end,
                 )
+            } else if to.x >= from.x + from.w && to.x - from.x - from.w <= next_to {
+                across(from, to, header_middle)
             } else {
                 let (start, end) = (corner(from, out_at, 0.), corner(to, in_at, 0.));
-                let arc = px(METRICS.arc_room * self.zoom * 0.8 + (from.y - to.y).max(0.));
+                // The farther, the higher: arcs over the same row stay apart.
+                let distance = ((to.x - from.x).abs() / width.max(1.)).min(1.);
+                let arc = METRICS.arc_room * self.zoom * (0.45 + 0.75 * distance);
+                let arc = px(arc + (from.y - to.y).max(0.));
                 (
                     start,
                     start - point(px(0.), arc),
@@ -843,6 +953,48 @@ impl MapModal {
                 )
             })
             .collect();
+        // From the header of a step to the header of the next one, in turn.
+        let steps: Vec<(usize, usize)> = map
+            .edges
+            .iter()
+            .copied()
+            .filter(|&(from, to)| map.nodes[from].step && map.nodes[to].step)
+            .collect();
+        let turn = (elapsed * 1.2) % (steps.len() as f32 + 1.);
+        let chain: Vec<(Curve, f32)> = steps
+            .iter()
+            .enumerate()
+            .map(|(index, &(from, to))| {
+                (
+                    across(rects[from], rects[to], header_middle),
+                    motion::ease_in_out_sine((turn - index as f32).clamp(0., 1.)),
+                )
+            })
+            .collect();
+        // Between the cards of two steps in a row: who talks to whom.
+        let in_step = |index: usize| {
+            let parent = map.nodes[index].parent;
+            !map.nodes[index].zone && parent.is_some_and(|parent| map.nodes[parent].step)
+        };
+        let reach = (METRICS.zone_gap * 1.6 + METRICS.gap * 2.) * self.zoom + 1.;
+        let links: Vec<(Curve, f32)> = map
+            .edges
+            .iter()
+            .filter(|&&(from, to)| in_step(from) && in_step(to))
+            .map(|&(from, to)| (rects[from], rects[to]))
+            .filter(|(from, to)| {
+                let distance = to.x - from.x - from.w;
+                (0. ..=reach).contains(&distance)
+            })
+            .enumerate()
+            .map(|(index, (from, to))| {
+                let phase = (elapsed * 0.4 + index as f32 * 0.17) % 1.;
+                (
+                    across(from, to, from.h * 0.5),
+                    motion::ease_in_out_sine(phase),
+                )
+            })
+            .collect();
         // The links of the card under the mouse, drawn over the cards.
         let focused: Vec<(Curve, f32)> = focus
             .map(|focus| {
@@ -851,8 +1003,15 @@ impl MapModal {
                     .filter(|(from, to)| *from == focus || *to == focus)
                     .map(|&(from, to)| {
                         let period = 1.6;
+                        let (source, target) = (rects[from], rects[to]);
+                        let same_chain =
+                            map.root_of(from) == map.root_of(to) && target.x >= source.x + source.w;
                         (
-                            curve_between(rects[from], rects[to], 0.5, 0.5),
+                            if same_chain {
+                                across(source, target, source.h * 0.5)
+                            } else {
+                                curve_between(source, target, 0.5, 0.5)
+                            },
                             motion::ease_in_out_sine((elapsed % period) / period),
                         )
                     })
@@ -893,8 +1052,8 @@ impl MapModal {
                 }
                 if reveal >= 1. {
                     for (at, radius) in [
-                        (bezier(start, control_a, control_b, end, *progress), 3.),
-                        (end, 4.5),
+                        (bezier(start, control_a, control_b, end, *progress), 2.),
+                        (end, 2.5),
                     ] {
                         let radius = px(radius);
                         let dot =
@@ -914,14 +1073,14 @@ impl MapModal {
         let flow_color = if focus.is_some() {
             colors.border.opacity(0.35)
         } else {
-            colors.text_muted.opacity(0.7)
+            colors.text_muted.opacity(0.55)
         };
         let highlight = status_colors.info;
         let paint_flows = paint;
         let flows_layer = canvas(
             move |_, _, _| (),
             move |bounds: Bounds<Pixels>, _, window, _| {
-                paint_flows(&flows, flow_color, 1.8, bounds.origin, window)
+                paint_flows(&flows, flow_color, 1.2, bounds.origin, window)
             },
         )
         .absolute()
@@ -931,7 +1090,9 @@ impl MapModal {
         let focus_layer = canvas(
             move |_, _, _| (),
             move |bounds: Bounds<Pixels>, _, window, _| {
-                paint(&focused, highlight, 2.5, bounds.origin, window)
+                paint(&chain, flow_color, 1.2, bounds.origin, window);
+                paint(&links, flow_color, 1., bounds.origin, window);
+                paint(&focused, highlight, 1.6, bounds.origin, window)
             },
         )
         .absolute()
@@ -1032,9 +1193,11 @@ impl MapModal {
                     .top(px(rect.y + 14. * (1. - position)))
                     .w(px(rect.w))
                     .h(px(rect.h))
-                    .p_2()
-                    .rounded_md()
-                    .border_2()
+                    .when(far, |card| card.px_1().flex().items_center())
+                    .when(!far, |card| card.p_2())
+                    .overflow_hidden()
+                    .rounded_lg()
+                    .border_1()
                     .when(
                         matches!(node.status, Status::Ghost | Status::Remove),
                         |card| card.border_dashed(),
@@ -1097,13 +1260,16 @@ impl MapModal {
                                             .truncate(),
                                     ),
                             )
-                            .child(
-                                Label::new(node.detail.clone())
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Muted)
-                                    .truncate(),
-                            )
-                            .when_some(first_reason, |card, reason| {
+                            // From far, only the names are readable.
+                            .when(!far, |card| {
+                                card.child(
+                                    Label::new(node.detail.clone())
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted)
+                                        .truncate(),
+                                )
+                            })
+                            .when_some(first_reason.filter(|_| !far), |card, reason| {
                                 card.child(
                                     Label::new(reason)
                                         .size(LabelSize::XSmall)
@@ -1137,6 +1303,7 @@ impl MapModal {
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
                 let pressed = event.pressed_button == Some(gpui::MouseButton::Left);
                 if this.pan.drag(event.position, pressed, &this.scroll) {
+                    this.fitting = false;
                     cx.notify();
                 }
             }))
@@ -1156,8 +1323,9 @@ impl MapModal {
             )
             .track_scroll(&self.scroll)
             .child(
-                div()
-                    .relative()
+                // A map smaller than the view stays in its middle.
+                h_flex()
+                    .justify_center()
                     .min_w_full()
                     .min_h_full()
                     .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
@@ -1165,17 +1333,25 @@ impl MapModal {
                     }))
                     .w(px(width))
                     .h(px(height))
-                    .child(flows_layer)
                     .child(
-                        // Text, icons and paddings are in rems: scaling them follows the cards.
-                        WithRemSize::new(window.rem_size() * self.zoom)
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size_full()
-                            .children(items),
-                    )
-                    .child(focus_layer),
+                        div()
+                            .relative()
+                            .flex_none()
+                            .w(px(width))
+                            .h(px(height))
+                            .child(flows_layer)
+                            .child(
+                                // Text, icons and paddings are in rems: scaling them follows
+                                // the cards.
+                                WithRemSize::new(window.rem_size() * self.zoom.max(FAR_TEXT))
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size_full()
+                                    .children(items),
+                            )
+                            .child(focus_layer),
+                    ),
             )
             .into_any_element()
     }
@@ -1308,6 +1484,10 @@ impl MapModal {
                         cx,
                     ));
                 }
+                let playbooks: Vec<String> = playbooks
+                    .into_iter()
+                    .filter(|playbook| self.runs_directly(playbook))
+                    .collect();
                 for (index, playbook) in playbooks.into_iter().enumerate() {
                     let (host, production, inventory_arg) =
                         (host.clone(), production.clone(), inventory_arg.clone());
@@ -1323,7 +1503,7 @@ impl MapModal {
                             ) {
                                 this.guarded_terminal(
                                     production.clone(),
-                                    ansible::shell_line("ansible-playbook", &args),
+                                    this.playbook_line(&args),
                                     window,
                                     cx,
                                 )
@@ -1353,10 +1533,33 @@ impl MapModal {
                     .inventory
                     .as_ref()
                     .and_then(|inventory| inventory.production_target("all"));
-                for (id, label, extra) in [
-                    ("map-run", "Run", ""),
-                    ("map-check", "Check (dry run)", " --check --diff"),
-                ] {
+                for (index, command) in self.ansible_project.commands.iter().enumerate() {
+                    // The Ansible tab asks for the values, where there is a form for them.
+                    if !command.playbooks.contains(&path) || !command.variables.is_empty() {
+                        continue;
+                    }
+                    let line = command.line.clone();
+                    let guard = command.production.clone().filter(|_| !command.dry_run);
+                    actions.push(Self::action_button(
+                        format!("map-command-{index}"),
+                        line.clone(),
+                        IconName::PlayFilled,
+                        move |this, window, cx| {
+                            this.guarded_terminal(guard.clone(), line.clone(), window, cx)
+                        },
+                        cx,
+                    ));
+                }
+                let direct: &[(&'static str, &'static str, &'static str)] =
+                    if self.runs_directly(&path) {
+                        &[
+                            ("map-run", "Run", ""),
+                            ("map-check", "Check (dry run)", " --check --diff"),
+                        ]
+                    } else {
+                        &[]
+                    };
+                for &(id, label, extra) in direct {
                     let (path, production, inventory_arg) =
                         (path.clone(), production.clone(), inventory_arg.clone());
                     actions.push(Self::action_button(
@@ -1367,10 +1570,7 @@ impl MapModal {
                             if let Ok(args) =
                                 ansible::playbook_args(&path, None, inventory_arg.as_deref())
                             {
-                                let command = format!(
-                                    "{}{extra}",
-                                    ansible::shell_line("ansible-playbook", &args)
-                                );
+                                let command = format!("{}{extra}", this.playbook_line(&args));
                                 let guard = if extra.is_empty() {
                                     production.clone()
                                 } else {
@@ -1402,6 +1602,19 @@ impl MapModal {
                     move |this, window, cx| this.terminal(logs.clone(), window, cx),
                     cx,
                 ));
+                let describe = format!("kubectl describe -n {namespace} {resource}");
+                actions.push(Self::action_button(
+                    "map-describe",
+                    "Describe",
+                    IconName::Terminal,
+                    move |this, window, cx| this.terminal(describe.clone(), window, cx),
+                    cx,
+                ));
+            }
+            Target::ClusterObject {
+                namespace,
+                resource,
+            } => {
                 let describe = format!("kubectl describe -n {namespace} {resource}");
                 actions.push(Self::action_button(
                     "map-describe",
@@ -1567,6 +1780,7 @@ impl MapModal {
 
 impl Render for MapModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.fit();
         self.center_on_tool();
         let viewport = window.viewport_size();
         let counts = self.full.as_ref().map(Map::counts);
@@ -1679,8 +1893,8 @@ impl Render for MapModal {
                 cx.listener(|this, _: &menu::SelectPrevious, _, cx| this.select_agent(-1, cx)),
             )
             .elevation_3(cx)
-            .w(viewport.width * 0.92)
-            .h(viewport.height * 0.85)
+            .w(viewport.width * 0.98)
+            .h(viewport.height * 0.94)
             .overflow_hidden()
             .child(
                 h_flex()
@@ -1756,6 +1970,23 @@ impl Render for MapModal {
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.link_project(cx)
                                         })),
+                                )
+                                .child(
+                                    Button::new(
+                                        "map-fit",
+                                        format!("{}%", (self.zoom * 100.).round()),
+                                    )
+                                    .label_size(LabelSize::Small)
+                                    .tooltip(Tooltip::text(
+                                        "Show the whole map. Ctrl and the wheel zoom.",
+                                    ))
+                                    .on_click(cx.listener(
+                                        |this, _: &ClickEvent, _, cx| {
+                                            this.fitting = true;
+                                            this.fitted = None;
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                                 .child(problems_button)
                                 .child(suggestions_button)
