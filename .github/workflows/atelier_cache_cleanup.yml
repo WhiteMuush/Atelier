@@ -1,0 +1,38 @@
+# Keeps the build caches under the 10 GB of the repository. Beyond, GitHub deletes the least
+# recently used one, which can be the cache of main that every branch and release starts from.
+name: Atelier cache cleanup
+
+on:
+  workflow_run:
+    workflows: [Atelier checks, Atelier release]
+    types: [completed]
+    branches: [main]
+  # For the pull requests closed without a merge.
+  schedule:
+    - cron: "43 4 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: atelier-cache-cleanup
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    name: prune
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write # delete the caches
+      pull-requests: read # keep those of the open pull requests
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prune
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: atelier/build/cache-prune.sh
