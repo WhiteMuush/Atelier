@@ -41,6 +41,10 @@ build:
 lint:
     shellcheck -x -P SCRIPTDIR atelier/install.sh atelier/bin/* atelier/lib/*.sh atelier/build/*.sh
 
+# Tests of atelier-update, with a temporary HOME and a fake release server
+test-update:
+    bash atelier/build/test-update.sh
+
 # Install Zed-free settings, extensions and tools (the classic installer)
 setup:
     bash atelier/install.sh
