@@ -590,6 +590,8 @@ pub mod agent {
     actions!(
         agent,
         [
+            /// Shows every AI session on the map, such as Claude or Codex, and what each is doing.
+            ShowSessions,
             /// Opens the agent settings UI.
             #[action(deprecated_aliases = ["agent::OpenConfiguration"])]
             OpenSettings,

@@ -20,7 +20,9 @@ use util::ResultExt as _;
 use workspace::{ModalView, OpenOptions, Workspace};
 
 use crate::{
-    DevOpsState, Tool, agent, ansible, commands,
+    DevOpsState, Tool, agent,
+    agent_map_view::AgentMap,
+    ansible, commands,
     map::{self, Input, Layer, Map, Node, Status, Target},
     map_scope::{self, Scope},
     motion,
@@ -68,6 +70,10 @@ pub struct MapModal {
     undeployed: bool,
     /// The folders whose resources are shown with those of the project.
     linked: Vec<PathBuf>,
+    /// The AI sessions, once they were asked for.
+    agents: Option<(Entity<AgentMap>, Subscription)>,
+    /// The map shows the AI sessions instead of the project. Remembered for each project.
+    showing_agents: bool,
     /// The tool the map was opened from: its cards stand out until "Whole chain".
     tool: Option<Tool>,
     /// The view still has to move to the cards of `tool`.
@@ -249,16 +255,22 @@ fn status_label(status: Status) -> &'static str {
     }
 }
 
-fn outside_key(root: &Path) -> String {
-    format!("atelier:map-outside:{}", root.display())
-}
-
-fn shows_outside(root: &Path, cx: &App) -> bool {
+fn remembered(choice: &str, root: &Path, cx: &App) -> bool {
     KeyValueStore::global(cx)
-        .read_kvp(&outside_key(root))
+        .read_kvp(&format!("atelier:{choice}:{}", root.display()))
         .log_err()
         .flatten()
         .is_some_and(|value| value == "1")
+}
+
+fn remember(choice: &str, root: &Path, value: bool, cx: &App) {
+    let key = format!("atelier:{choice}:{}", root.display());
+    let value = if value { "1" } else { "0" };
+    let kvp = KeyValueStore::global(cx);
+    db::write_and_log(
+        cx,
+        move || async move { kvp.write_kvp(key, value.into()).await },
+    );
 }
 
 impl MapModal {
@@ -267,10 +279,11 @@ impl MapModal {
         state: Entity<DevOpsState>,
         root: PathBuf,
         tool: Option<Tool>,
+        agents: Option<bool>,
         cx: &mut Context<Self>,
     ) -> Self {
         let observe = cx.observe(&state, |this, _, cx| this.rebuild(cx));
-        let outside = shows_outside(&root, cx);
+        let outside = remembered("map-outside", &root, cx);
         let mut this = Self {
             workspace,
             state,
@@ -290,6 +303,8 @@ impl MapModal {
             outside_count: 0,
             undeployed: false,
             linked: Vec::new(),
+            agents: None,
+            showing_agents: false,
             tool,
             centering: tool.is_some(),
             complete: false,
@@ -301,8 +316,46 @@ impl MapModal {
             action_task: Task::ready(()),
             _observe: observe,
         };
+        if agents.unwrap_or_else(|| remembered("map-agents", &this.root, cx)) {
+            this.show_agents(true, cx);
+        }
         this.rebuild(cx);
         this
+    }
+
+    fn show_agents(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.showing_agents = shown;
+        if shown && self.agents.is_none() {
+            let workspace = self.workspace.clone();
+            let agents = cx.new(|cx| AgentMap::new(workspace, cx));
+            let dismissed = cx.subscribe(&agents, |_, _, _: &DismissEvent, cx| {
+                cx.emit(DismissEvent);
+            });
+            self.agents = Some((agents, dismissed));
+        }
+        cx.notify();
+    }
+
+    fn choose_agents(&mut self, shown: bool, cx: &mut Context<Self>) {
+        remember("map-agents", &self.root, shown, cx);
+        self.show_agents(shown, cx);
+    }
+
+    fn shown_agents(&self) -> Option<Entity<AgentMap>> {
+        let (agents, _) = self.agents.as_ref().filter(|_| self.showing_agents)?;
+        Some(agents.clone())
+    }
+
+    fn select_agent(&mut self, step: isize, cx: &mut Context<Self>) {
+        if let Some(agents) = self.shown_agents() {
+            agents.update(cx, |agents, cx| agents.select_by(step, cx));
+        }
+    }
+
+    fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(agents) = self.shown_agents() {
+            agents.update(cx, |agents, cx| agents.open_selected(window, cx));
+        }
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
@@ -363,13 +416,7 @@ impl MapModal {
 
     fn toggle_outside(&mut self, cx: &mut Context<Self>) {
         self.outside = !self.outside;
-        let key = outside_key(&self.root);
-        let value = if self.outside { "1" } else { "0" };
-        let kvp = KeyValueStore::global(cx);
-        db::write_and_log(
-            cx,
-            move || async move { kvp.write_kvp(key, value.into()).await },
-        );
+        remember("map-outside", &self.root, self.outside, cx);
         self.rebuild(cx);
     }
 
@@ -1573,15 +1620,41 @@ impl Render for MapModal {
                     }))
             })
             .collect();
-        let body = match &self.map {
-            Some(map) if map.nodes.is_empty() => self.render_empty(cx),
-            Some(map) => self.render_map(map, window, cx),
-            None => div().flex_1().into_any_element(),
+        let agents = self.shown_agents();
+        let project = agents.is_none();
+        let body = match agents {
+            Some(agents) => div().size_full().child(agents).into_any_element(),
+            None => {
+                let map = match &self.map {
+                    Some(map) if map.nodes.is_empty() => self.render_empty(cx),
+                    Some(map) => self.render_map(map, window, cx),
+                    None => div().flex_1().into_any_element(),
+                };
+                h_flex()
+                    .size_full()
+                    .items_start()
+                    .child(map)
+                    .child(self.render_side(cx))
+                    .into_any_element()
+            }
         };
+        let show_buttons = [("Project", false), ("Agents", true)].map(|(label, agents)| {
+            Button::new(label, label)
+                .label_size(LabelSize::Small)
+                .toggle_state(self.showing_agents == agents)
+                .on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| this.choose_agents(agents, cx)),
+                )
+        });
         v_flex()
             .key_context("AtelierMap")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(Self::confirm))
+            .on_action(cx.listener(|this, _: &menu::SelectNext, _, cx| this.select_agent(1, cx)))
+            .on_action(
+                cx.listener(|this, _: &menu::SelectPrevious, _, cx| this.select_agent(-1, cx)),
+            )
             .elevation_3(cx)
             .w(viewport.width * 0.92)
             .h(viewport.height * 0.85)
@@ -1600,7 +1673,8 @@ impl Render for MapModal {
                             .gap_2()
                             .min_w_0()
                             .child(Headline::new("Map").size(HeadlineSize::Small))
-                            .when_some(counts, |row, (fine, ..)| {
+                            .children(show_buttons)
+                            .when_some(counts.filter(|_| project), |row, (fine, ..)| {
                                 row.child(
                                     Label::new(format!("{fine} in place"))
                                         .size(LabelSize::Small)
@@ -1608,7 +1682,10 @@ impl Render for MapModal {
                                 )
                             })
                             .when(
-                                self.undeployed && self.outside_count > 0 && !self.outside,
+                                project
+                                    && self.undeployed
+                                    && self.outside_count > 0
+                                    && !self.outside,
                                 |row| {
                                     row.child(
                                         Label::new("Nothing running here belongs to this project")
@@ -1617,7 +1694,7 @@ impl Render for MapModal {
                                     )
                                 },
                             )
-                            .children(linked_buttons)
+                            .when(project, |row| row.children(linked_buttons))
                             .when_some(self.status.clone(), |row, (status, color)| {
                                 row.child(
                                     div().max_w(px(280.)).child(
@@ -1632,36 +1709,42 @@ impl Render for MapModal {
                     .child(
                         h_flex()
                             .gap_1()
-                            .when(self.tool.is_some(), |row| {
-                                row.child(
-                                    Button::new("map-whole-chain", "Whole chain")
-                                        .label_size(LabelSize::Small)
-                                        .tooltip(Tooltip::text("Show every tool at full strength"))
+                            .when(project, |row| {
+                                row.when(self.tool.is_some(), |row| {
+                                    row.child(
+                                        Button::new("map-whole-chain", "Whole chain")
+                                            .label_size(LabelSize::Small)
+                                            .tooltip(Tooltip::text(
+                                                "Show every tool at full strength",
+                                            ))
+                                            .on_click(cx.listener(
+                                                |this, _: &ClickEvent, _, cx| {
+                                                    this.tool = None;
+                                                    cx.notify();
+                                                },
+                                            )),
+                                    )
+                                })
+                                .when(self.outside_count > 0, |row| row.child(outside_button))
+                                .child(
+                                    IconButton::new("map-link", IconName::Link)
+                                        .icon_size(IconSize::Small)
+                                        .tooltip(Tooltip::text("Link another project to this one"))
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                            this.tool = None;
-                                            cx.notify();
+                                            this.link_project(cx)
+                                        })),
+                                )
+                                .child(problems_button)
+                                .child(suggestions_button)
+                                .child(
+                                    IconButton::new("map-refresh", IconName::RotateCw)
+                                        .icon_size(IconSize::Small)
+                                        .tooltip(Tooltip::text("Reload every tool"))
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.state.update(cx, |state, cx| state.refresh(cx));
                                         })),
                                 )
                             })
-                            .when(self.outside_count > 0, |row| row.child(outside_button))
-                            .child(
-                                IconButton::new("map-link", IconName::Link)
-                                    .icon_size(IconSize::Small)
-                                    .tooltip(Tooltip::text("Link another project to this one"))
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.link_project(cx)
-                                    })),
-                            )
-                            .child(problems_button)
-                            .child(suggestions_button)
-                            .child(
-                                IconButton::new("map-refresh", IconName::RotateCw)
-                                    .icon_size(IconSize::Small)
-                                    .tooltip(Tooltip::text("Reload every tool"))
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.state.update(cx, |state, cx| state.refresh(cx));
-                                    })),
-                            )
                             .child(
                                 IconButton::new("map-close", IconName::Close)
                                     .icon_size(IconSize::Small)
@@ -1671,14 +1754,7 @@ impl Render for MapModal {
                             ),
                     ),
             )
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .items_start()
-                    .child(body)
-                    .child(self.render_side(cx)),
-            )
+            .child(div().flex_1().min_h_0().child(body))
     }
 }
 
@@ -1700,7 +1776,16 @@ mod tests {
         let state = cx.new(|cx| DevOpsState::new(project, cx));
         let open = |root: &str, cx: &mut TestAppContext| {
             let root = PathBuf::from(root);
-            cx.new(|cx| MapModal::new(WeakEntity::new_invalid(), state.clone(), root, None, cx))
+            cx.new(|cx| {
+                MapModal::new(
+                    WeakEntity::new_invalid(),
+                    state.clone(),
+                    root,
+                    None,
+                    None,
+                    cx,
+                )
+            })
         };
         let shown =
             |map: &Entity<MapModal>, cx: &TestAppContext| map.read_with(cx, |map, _| map.outside);

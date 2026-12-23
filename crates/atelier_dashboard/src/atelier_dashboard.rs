@@ -74,8 +74,6 @@ actions!(
         ShowPipeline,
         /// Shows the map of the project's whole DevOps chain, with what to fix, add or remove.
         ShowMap,
-        /// Shows every AI agent session, such as Claude or Codex, what it is doing, and opens one.
-        ShowAgentSessions,
         /// Shows the pipeline diagram at its normal size again.
         ResetZoom,
         /// Runs atelier-update in a terminal: it installs the latest release of Atelier.
@@ -118,17 +116,16 @@ pub fn init(cx: &mut App) {
         workspace.register_action(open_tool);
         workspace.register_action(show_pipeline);
         workspace.register_action(update_atelier);
-        workspace.register_action(|workspace, _: &ShowAgentSessions, window, cx| {
-            let handle = cx.weak_entity();
-            workspace.toggle_modal(window, cx, |_, cx| {
-                agent_map_view::AgentMapModal::new(handle, cx)
-            });
-        });
+        workspace.register_action(
+            |workspace, _: &zed_actions::agent::ShowSessions, window, cx| {
+                show_map(workspace, None, Some(true), window, cx)
+            },
+        );
         workspace.register_action(|workspace, _: &ShowMap, window, cx| {
-            show_map(workspace, None, window, cx)
+            show_map(workspace, None, None, window, cx)
         });
         workspace.register_action(|workspace, action: &ShowToolMap, window, cx| {
-            show_map(workspace, Some(action.tool), window, cx)
+            show_map(workspace, Some(action.tool), Some(false), window, cx)
         });
         workspace.register_action(|workspace, _: &ToggleLauncher, _, cx| {
             if let Some(launcher) = workspace.status_bar().read(cx).item_of_type::<Launcher>() {
@@ -209,9 +206,11 @@ fn show_pipeline(
     });
 }
 
+/// `agents`: the AI sessions rather than the project, or what was shown last time.
 fn show_map(
     workspace: &mut Workspace,
     tool: Option<Tool>,
+    agents: Option<bool>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
@@ -223,7 +222,7 @@ fn show_map(
     };
     let handle = cx.weak_entity();
     workspace.toggle_modal(window, cx, |_, cx| {
-        map_view::MapModal::new(handle, state, root, tool, cx)
+        map_view::MapModal::new(handle, state, root, tool, agents, cx)
     });
 }
 

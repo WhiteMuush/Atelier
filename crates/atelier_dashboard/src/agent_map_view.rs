@@ -1,4 +1,4 @@
-//! The agent sessions window: one zone per open project, one card per session, with what each
+//! The agents side of the map: one zone per open project, one card per session, with what each
 //! agent is doing now. A session that left the agent panel keeps its card and opens again.
 
 use std::time::Duration;
@@ -12,13 +12,12 @@ use agent_ui::{
 };
 use chrono::Utc;
 use gpui::{
-    ClickEvent, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, ScrollHandle,
-    Subscription, Task, WeakEntity,
+    ClickEvent, DismissEvent, Entity, EventEmitter, ScrollHandle, Subscription, Task, WeakEntity,
 };
 use project::AgentServerStore;
 use ui::{LoadingLabel, Tooltip, prelude::*};
 use util::ResultExt as _;
-use workspace::{ModalView, Workspace};
+use workspace::Workspace;
 
 use crate::agent_map::{self, Card, State};
 
@@ -42,7 +41,7 @@ struct Line {
     text: SharedString,
 }
 
-pub struct AgentMapModal {
+pub struct AgentMap {
     workspace: WeakEntity<Workspace>,
     zones: Vec<Zone>,
     selected: Option<ThreadId>,
@@ -51,24 +50,12 @@ pub struct AgentMapModal {
     show_all: bool,
     loaded: bool,
     scroll: ScrollHandle,
-    focus_handle: FocusHandle,
     refresh_task: Option<Task<()>>,
     _age_task: Task<()>,
     subscriptions: Vec<Subscription>,
 }
 
-impl EventEmitter<DismissEvent> for AgentMapModal {}
-impl ModalView for AgentMapModal {
-    fn fade_out_background(&self) -> bool {
-        true
-    }
-}
-
-impl Focusable for AgentMapModal {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-}
+impl EventEmitter<DismissEvent> for AgentMap {}
 
 /// What the session is at: its last tool call, or the start of its last answer.
 fn activity(thread: &AcpThread, cx: &App) -> Option<SharedString> {
@@ -175,7 +162,7 @@ fn live_card(
     Some((card, entity))
 }
 
-impl AgentMapModal {
+impl AgentMap {
     pub fn new(workspace: WeakEntity<Workspace>, cx: &mut Context<Self>) -> Self {
         let age_task = cx.spawn(async move |this, cx| {
             loop {
@@ -193,7 +180,6 @@ impl AgentMapModal {
             show_all: false,
             loaded: false,
             scroll: ScrollHandle::new(),
-            focus_handle: cx.focus_handle(),
             refresh_task: None,
             _age_task: age_task,
             subscriptions: Vec::new(),
@@ -362,7 +348,7 @@ impl AgentMapModal {
         self.refresh(cx);
     }
 
-    fn select_by(&mut self, step: isize, cx: &mut Context<Self>) {
+    pub fn select_by(&mut self, step: isize, cx: &mut Context<Self>) {
         let ids: Vec<ThreadId> = self
             .zones
             .iter()
@@ -382,11 +368,7 @@ impl AgentMapModal {
         }
     }
 
-    fn cancel(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
-        cx.emit(DismissEvent);
-    }
-
-    fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(thread_id) = self.selected {
             self.open(thread_id, window, cx);
         }
@@ -690,9 +672,8 @@ impl AgentMapModal {
     }
 }
 
-impl Render for AgentMapModal {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let viewport = window.viewport_size();
+impl Render for AgentMap {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let hidden: usize = self
             .zones
             .iter()
@@ -713,25 +694,13 @@ impl Render for AgentMapModal {
             .map(|(index, zone)| self.render_zone(index, zone, cx))
             .collect();
         v_flex()
-            .key_context("AtelierAgentMap")
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::cancel))
-            .on_action(cx.listener(Self::confirm))
-            .on_action(cx.listener(|this, _: &menu::SelectNext, _, cx| this.select_by(1, cx)))
-            .on_action(cx.listener(|this, _: &menu::SelectPrevious, _, cx| this.select_by(-1, cx)))
-            .elevation_3(cx)
-            .w(viewport.width * 0.92)
-            .h(viewport.height * 0.85)
-            .overflow_hidden()
+            .size_full()
             .child(
                 h_flex()
                     .flex_none()
                     .px_3()
-                    .py_2()
+                    .pt_3()
                     .gap_2()
-                    .border_b_1()
-                    .border_color(cx.theme().colors().border)
-                    .child(Headline::new("Agent sessions").size(HeadlineSize::Small))
                     .child(
                         Label::new(summary)
                             .size(LabelSize::Small)
@@ -748,14 +717,7 @@ impl Render for AgentMapModal {
                                     cx.notify();
                                 })),
                         )
-                    })
-                    .child(
-                        IconButton::new("agent-map-close", IconName::Close)
-                            .icon_size(IconSize::Small)
-                            .on_click(
-                                cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(DismissEvent)),
-                            ),
-                    ),
+                    }),
             )
             .child(
                 h_flex()
