@@ -598,6 +598,7 @@ mod tests {
             container: None,
             port: None,
             created: None,
+            release: None,
         }
     }
 

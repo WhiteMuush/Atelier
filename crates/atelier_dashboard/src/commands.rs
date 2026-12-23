@@ -328,6 +328,7 @@ mod tests {
             container: Some("api".into()),
             port: Some(8080),
             created: None,
+            release: None,
         }
     }
 

@@ -6,8 +6,8 @@ use std::{path::PathBuf, sync::Arc, time::Instant};
 use editor::Editor;
 use gpui::{
     Bounds, ClickEvent, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
-    PathBuilder, Pixels, Point, PromptLevel, ScrollHandle, Subscription, Task, WeakEntity, canvas,
-    point, px, quad, size,
+    PathBuilder, PathPromptOptions, Pixels, Point, PromptLevel, ScrollHandle, Subscription, Task,
+    WeakEntity, canvas, point, px, quad, size,
 };
 use task::{HideStrategy, RevealStrategy, RevealTarget, Shell, SpawnInTerminal, TaskId};
 use ui::{Tooltip, prelude::*};
@@ -17,6 +17,7 @@ use workspace::{ModalView, OpenOptions, Workspace};
 use crate::{
     DevOpsState, Tool, agent, ansible, commands,
     map::{self, Input, Layer, Map, Node, Status, Target},
+    map_scope::{self, Scope},
     motion,
     pan::Pan,
     pipeline,
@@ -54,6 +55,14 @@ pub struct MapModal {
     hovered: Option<usize>,
     problems: bool,
     suggestions: bool,
+    /// Also show what belongs to other projects.
+    outside: bool,
+    /// How many resources belong to other projects.
+    outside_count: usize,
+    /// Nothing that runs belongs to the project.
+    undeployed: bool,
+    /// The folders whose resources are shown with those of the project.
+    linked: Vec<PathBuf>,
     /// The tool the map was opened from: its cards stand out until "Whole chain".
     tool: Option<Tool>,
     /// The view still has to move to the cards of `tool`.
@@ -259,6 +268,10 @@ impl MapModal {
             problems: false,
             // The security cards are mostly the missing ones.
             suggestions: tool == Some(Tool::Security),
+            outside: false,
+            outside_count: 0,
+            undeployed: false,
+            linked: Vec::new(),
             tool,
             centering: tool.is_some(),
             complete: false,
@@ -296,17 +309,82 @@ impl MapModal {
         }
         let root = self.root.clone();
         let complete = snapshot.is_some();
+        let outside = self.outside;
         self.build_task = cx.spawn(async move |this, cx| {
-            let map = cx
-                .background_spawn(async move { map::build(collect(&root, snapshot.as_deref())) })
+            let (map, outside_count, undeployed, linked) = cx
+                .background_spawn(async move {
+                    let linked = map_scope::linked_projects(&root)
+                        .log_err()
+                        .unwrap_or_default();
+                    let compose = snapshot
+                        .as_deref()
+                        .and_then(|snapshot| snapshot.docker.as_ref()?.as_ref().ok())
+                        .is_some_and(|docker| docker.compose);
+                    let mut input = collect(&root, snapshot.as_deref());
+                    let count = Scope::read(&root, &linked).apply(&mut input, compose);
+                    let undeployed = input.workloads.is_empty()
+                        && input.releases.is_empty()
+                        && input.containers.is_empty();
+                    if outside {
+                        input = collect(&root, snapshot.as_deref());
+                    }
+                    (map::build(input), count, undeployed, linked)
+                })
                 .await;
             this.update(cx, |this, cx| {
                 this.full = Some(map);
+                this.outside_count = outside_count;
+                this.undeployed = undeployed;
+                this.linked = linked;
                 this.complete = complete;
                 this.apply_view(cx);
             })
             .log_err();
         });
+    }
+
+    fn link_project(&mut self, cx: &mut Context<Self>) {
+        let folders = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some("Link to this project".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Some(folders) = folders
+                .await
+                .ok()
+                .and_then(|picked| picked.log_err())
+                .flatten()
+            else {
+                return;
+            };
+            this.update(cx, |this, cx| this.set_links(folders, true, cx))
+                .log_err();
+        })
+        .detach();
+    }
+
+    fn set_links(&mut self, folders: Vec<PathBuf>, linked: bool, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    folders
+                        .iter()
+                        .try_for_each(|folder| map_scope::set_link(&root, folder, linked))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.status = result
+                    .err()
+                    .map(|error| (format!("{error:#}").into(), Color::Error));
+                this.rebuild(cx);
+                cx.notify();
+            })
+            .log_err();
+        })
+        .detach();
     }
 
     fn apply_view(&mut self, cx: &mut Context<Self>) {
@@ -1433,6 +1511,39 @@ impl Render for MapModal {
             this.suggestions = !this.suggestions;
             this.apply_view(cx);
         }));
+        let outside_button = Button::new(
+            "map-outside",
+            format!("Other projects · {}", self.outside_count),
+        )
+        .label_size(LabelSize::Small)
+        .toggle_state(self.outside)
+        .color(Color::Muted)
+        .tooltip(Tooltip::text(
+            "Show what runs here without a link to this project",
+        ))
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.outside = !this.outside;
+            this.rebuild(cx);
+        }));
+        let linked_buttons: Vec<_> = self
+            .linked
+            .iter()
+            .enumerate()
+            .map(|(index, folder)| {
+                let name = folder
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let folder = folder.clone();
+                Button::new(("map-linked", index), format!("+ {name}"))
+                    .label_size(LabelSize::Small)
+                    .color(Color::Accent)
+                    .tooltip(Tooltip::text("Linked project: click to remove the link"))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.set_links(vec![folder.clone()], false, cx);
+                    }))
+            })
+            .collect();
         let body = match &self.map {
             Some(map) if map.nodes.is_empty() => self.render_empty(cx),
             Some(map) => self.render_map(map, window, cx),
@@ -1467,6 +1578,17 @@ impl Render for MapModal {
                                         .color(Color::Muted),
                                 )
                             })
+                            .when(
+                                self.undeployed && self.outside_count > 0 && !self.outside,
+                                |row| {
+                                    row.child(
+                                        Label::new("Nothing running here belongs to this project")
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted),
+                                    )
+                                },
+                            )
+                            .children(linked_buttons)
                             .when_some(self.status.clone(), |row, (status, color)| {
                                 row.child(
                                     div().max_w(px(280.)).child(
@@ -1492,6 +1614,15 @@ impl Render for MapModal {
                                         })),
                                 )
                             })
+                            .when(self.outside_count > 0, |row| row.child(outside_button))
+                            .child(
+                                IconButton::new("map-link", IconName::Link)
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(Tooltip::text("Link another project to this one"))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.link_project(cx)
+                                    })),
+                            )
                             .child(problems_button)
                             .child(suggestions_button)
                             .child(

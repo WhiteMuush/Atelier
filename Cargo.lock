@@ -1315,6 +1315,7 @@ dependencies = [
  "gpui",
  "menu",
  "multi_buffer",
+ "paths",
  "project",
  "schemars 1.0.4",
  "serde",

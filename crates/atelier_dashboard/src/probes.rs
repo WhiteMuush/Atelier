@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     ffi::OsStr,
     path::{Path, PathBuf},
     time::Duration,
@@ -117,6 +118,8 @@ pub struct Workload {
     pub port: Option<u16>,
     /// `metadata.creationTimestamp`, RFC 3339.
     pub created: Option<String>,
+    /// The Helm release that installed it.
+    pub release: Option<String>,
 }
 
 impl Workload {
@@ -746,6 +749,8 @@ fn parse_workloads(output: &str) -> Result<Vec<Workload>> {
         namespace: String,
         #[serde(default)]
         creation_timestamp: Option<String>,
+        #[serde(default)]
+        annotations: Option<HashMap<String, String>>,
     }
     #[derive(Deserialize, Default)]
     struct Spec {
@@ -814,6 +819,10 @@ fn parse_workloads(output: &str) -> Result<Vec<Workload>> {
                     .first()
                     .and_then(|container| container.name.clone()),
                 created: item.metadata.creation_timestamp,
+                release: item
+                    .metadata
+                    .annotations
+                    .and_then(|mut annotations| annotations.remove("meta.helm.sh/release-name")),
                 port: item
                     .spec
                     .template
@@ -1081,6 +1090,7 @@ mod tests {
             container: None,
             port: None,
             created: None,
+            release: None,
             desired: 1,
         };
         assert_eq!(
