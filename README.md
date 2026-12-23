@@ -1,6 +1,3 @@
-> [!IMPORTANT]
-> Remove this line to confirm you've reviewed this PR before submitting.
-
 <div align="center">
 
 <h1><img src="atelier/assets/logo.svg" width="44" align="absmiddle" alt="" />&nbsp;Atelier</h1>
