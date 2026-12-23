@@ -1,0 +1,145 @@
+# Atelier's own checks. The other workflows come from Zed and are skipped in this repository.
+name: Atelier checks
+
+on:
+  push:
+    # main fills the build cache that every other branch starts from.
+    branches: [main, "feat/**", "fix/**", "ci/**"]
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: atelier-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  crates:
+    name: crates
+    # A pull request from one of the branches above already has the checks of its push.
+    if: >-
+      github.event_name == 'push' ||
+      github.event.pull_request.head.repo.full_name != github.repository ||
+      !(startsWith(github.head_ref, 'feat/') || startsWith(github.head_ref, 'fix/') || startsWith(github.head_ref, 'ci/'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      packages: ${{ steps.crates.outputs.packages }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: List the crates to check
+        id: crates
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.base_ref || github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/heads/main ]]; then
+            files=.github/workflows/atelier_checks.yml
+          else
+            files="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${BASE}...${GITHUB_SHA}" --jq '.files[].filename')"
+          fi
+          packages="$(atelier/build/changed-crates.sh <<< "${files}")"
+          echo "Crates: ${packages}"
+          echo "packages=$(sed -E 's/([^ ]+)/--package \1/g' <<< "${packages}")" >> "${GITHUB_OUTPUT}"
+
+  format:
+    name: scripts and formatting
+    needs: crates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      PACKAGES: ${{ needs.crates.outputs.packages }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Shell scripts
+        run: shellcheck -x -P SCRIPTDIR atelier/install.sh atelier/bin/* atelier/lib/*.sh atelier/build/*.sh
+      - name: Rust formatting
+        run: |
+          read -ra packages <<< "${PACKAGES}"
+          cargo fmt "${packages[@]}" -- --check
+
+  rust:
+    name: ${{ matrix.check }}
+    needs: crates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - check: clippy
+            cache-size: 2G
+          - check: tests
+            cache-size: 4G
+    env:
+      CC: clang
+      CXX: clang++
+      CARGO_INCREMENTAL: "0"
+      # Half the disk and cache space; a failed assertion still prints its file and line.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_CACHE_SIZE: ${{ matrix.cache-size }}
+      SCCACHE_IDLE_TIMEOUT: "0"
+      PACKAGES: ${{ needs.crates.outputs.packages }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the build packages
+        run: ./script/linux
+      - uses: taiki-e/install-action@a6b2e2dcd845ddd7f509ce4f3ed3d922b80cc5d9 # v2.84.0
+        with:
+          tool: nextest,sccache
+      - name: Restore the compiled crates
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/sccache
+          key: atelier-${{ matrix.check }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            atelier-${{ matrix.check }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            atelier-${{ matrix.check }}-
+      - name: Clippy
+        if: matrix.check == 'clippy'
+        run: |
+          read -ra packages <<< "${PACKAGES}"
+          ./script/clippy "${packages[@]}"
+      - name: Tests
+        if: matrix.check == 'tests'
+        run: |
+          read -ra packages <<< "${PACKAGES}"
+          cargo nextest run --no-fail-fast --no-tests=warn "${packages[@]}"
+      - name: Measure the cache
+        id: stats
+        if: always()
+        run: |
+          set -euo pipefail
+          sccache --show-stats
+          df -h / | tail -n 1
+          compiled="$(sccache --show-stats --stats-format json | jq '[.stats.cache_misses.counts[]] | add // 0')"
+          # The repository has 10 GB of cache: only store it again when it saves real time.
+          if [[ "${compiled}" -gt 150 ]]; then
+            echo "save=true" >> "${GITHUB_OUTPUT}"
+          fi
+          sccache --stop-server > /dev/null
+      - name: Store the compiled crates
+        if: always() && steps.stats.outputs.save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/sccache
+          key: ${{ steps.cache.outputs.cache-primary-key }}
