@@ -26,6 +26,7 @@ use ui::{ContextMenu, right_click_menu};
 const SIDEBAR_RESIZE_HANDLE_SIZE: Pixels = px(6.0);
 
 use crate::open_remote_project_with_existing_connection;
+use crate::project_tabs::DraggedProject;
 use crate::{
     CloseIntent, CloseWindow, DockPosition, Event as WorkspaceEvent, Item, ModalView, OpenMode,
     OpenOptions, OpenVisible, Panel, Workspace, WorkspaceId,
@@ -1020,6 +1021,31 @@ impl MultiWorkspace {
         self.serialize(cx);
         cx.notify();
         true
+    }
+
+    /// Puts the project `key` in the place of `target`.
+    pub fn move_project_group_to(
+        &mut self,
+        key: &ProjectGroupKey,
+        target: &ProjectGroupKey,
+        cx: &mut Context<Self>,
+    ) {
+        let position = |key: &ProjectGroupKey| {
+            self.project_groups
+                .iter()
+                .position(|group| group.key == *key)
+        };
+        let (Some(from), Some(to)) = (position(key), position(target)) else {
+            return;
+        };
+        if from == to {
+            return;
+        }
+        let group = self.project_groups.remove(from);
+        self.project_groups.insert(to, group);
+        cx.emit(MultiWorkspaceEvent::ProjectGroupsChanged);
+        self.serialize(cx);
+        cx.notify();
     }
 
     pub fn move_project_group_down(
@@ -2385,6 +2411,10 @@ impl Render for MultiWorkspace {
                         .flex_1()
                         .size_full()
                         .overflow_hidden()
+                        .on_drop(cx.listener(|this, project: &DraggedProject, window, cx| {
+                            this.open_project_group_in_new_window(&project.key, window, cx)
+                                .detach_and_log_err(cx);
+                        }))
                         .child(self.workspace().clone()),
                 )
                 .children(right_sidebar)
