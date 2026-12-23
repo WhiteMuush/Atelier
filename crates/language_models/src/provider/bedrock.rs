@@ -828,7 +828,9 @@ impl State {
         if self.model_catalog.is_some() {
             let error = error?;
             Some((
-                format!("Atelier keeps the earlier account list, which may be out of date. {error}"),
+                format!(
+                    "Atelier keeps the earlier account list, which may be out of date. {error}"
+                ),
                 true,
             ))
         } else if self.uses_public_catalog() {
@@ -3458,7 +3460,7 @@ impl Render for ConfigurationView {
             .child(Headline::new("Amazon Bedrock").size(HeadlineSize::Small))
             .child(
                 Label::new(
-                    "To use Atelier's agent with Bedrock, you can set a custom authentication strategy through your settings file or use static credentials.",
+                    "To use Zed's agent with Bedrock, you can set a custom authentication strategy through your settings file or use static credentials.",
                 )
                 .color(Color::Muted),
             )

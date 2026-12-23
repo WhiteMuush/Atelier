@@ -1345,7 +1345,7 @@ mod tests {
                         "Atelier".into(),
                         Some("Subscribed to Business".into()),
                         Some(InlineDescription::Text(
-                            "You have access to Atelier's hosted models through your organization."
+                            "You have access to Zed's hosted models through your organization."
                                 .into(),
                         )),
                         cloud::test_support::young_account_configuration(),
@@ -1378,7 +1378,7 @@ mod tests {
                 .expect("provider description should be rendered");
             let configuration_bounds = visual_context
                 .debug_bounds("zed-ai-configuration")
-                .expect("Atelier AI configuration should be rendered");
+                .expect("Zed AI configuration should be rendered");
 
             assert!(
                 configuration_bounds.right() <= provider_row_bounds.right(),
