@@ -31,6 +31,7 @@ pub struct Launcher {
     /// Changes on every open and close so the animations restart.
     generation: usize,
     close_task: Option<Task<()>>,
+    can_update: bool,
 }
 
 struct Item {
@@ -52,6 +53,7 @@ impl Launcher {
             phase: Phase::Closed,
             generation: 0,
             close_task: None,
+            can_update: crate::update_command().is_some(),
         }
     }
 
@@ -130,6 +132,17 @@ impl Launcher {
                 count: None,
                 active: false,
                 action: Box::new(zed_actions::assistant::ToggleFocus),
+            });
+        }
+        if self.can_update {
+            items.push(Item {
+                id: "update".into(),
+                icon: Icon::new(IconName::Download),
+                label: "Update".into(),
+                health: None,
+                count: None,
+                active: false,
+                action: Box::new(crate::UpdateAtelier),
             });
         }
         items

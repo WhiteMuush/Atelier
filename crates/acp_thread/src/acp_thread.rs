@@ -16354,7 +16354,7 @@ mod tests {
             indoc! {r#"
             ## User
 
-            Hello from Zed!
+            Hello from Atelier!
 
             ## Assistant
 

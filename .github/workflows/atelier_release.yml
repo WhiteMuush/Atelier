@@ -1,0 +1,182 @@
+# Builds Atelier on GitHub and publishes it. Three ways to start it:
+# - the "Run workflow" button (Actions tab) builds main, then creates the tag and the release;
+# - pushing a tag atelier-* builds and publishes that tag;
+# - changing the build on a ci/** branch only keeps the archive as a workflow artifact.
+name: Atelier release
+
+on:
+  push:
+    tags: ["atelier-*"]
+    branches: ["ci/**"]
+    paths:
+      - .github/workflows/atelier_release.yml
+      - atelier/build/install-editor.sh
+      - atelier/build/package-release.sh
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, for example 2026.12.31. Empty: the date of today"
+        type: string
+      publish:
+        description: "Publish it on the Releases page (from main only)"
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: atelier-release-${{ github.ref }}
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/heads/ci/') }}
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-24.04
+    # The binary needs the glibc of the system it is built on, or a newer one. 22.04 has 2.35:
+    # it covers Ubuntu 22.04, Debian 12, Fedora 36 and later. The ubuntu-22.04 runner itself
+    # stops in April 2027, its container image does not.
+    container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+    timeout-minutes: 350
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      publish: ${{ steps.version.outputs.publish }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      # The archive has no debug information: not producing it saves memory and disk.
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CC: clang
+      CXX: clang++
+      RUSTC_WRAPPER: sccache
+      SCCACHE_CACHE_SIZE: 3G
+      SCCACHE_IDLE_TIMEOUT: "0"
+    steps:
+      - name: Install git
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends ca-certificates curl git jq xz-utils zstd
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Choose the version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          REPOSITORY_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          today="atelier-$(date -u +%Y.%m.%d)"
+          tag_exists() { git ls-remote --exit-code --tags "${REPOSITORY_URL}" "refs/tags/$1" > /dev/null; }
+          publish=false
+          if [[ "${GITHUB_REF_TYPE}" == tag ]]; then
+            tag="${GITHUB_REF_NAME}"
+            publish=true
+          elif [[ "${GITHUB_EVENT_NAME}" == push ]]; then
+            tag="${today}-test.${GITHUB_RUN_NUMBER}"
+          else
+            if [[ -n "${INPUT_VERSION}" ]]; then
+              tag="atelier-${INPUT_VERSION#atelier-}"
+              ! tag_exists "${tag}" || { echo "::error::${tag} already exists"; exit 1; }
+            else
+              tag="${today}"
+              for ((number = 2; ; number++)); do
+                tag_exists "${tag}" || break
+                tag="${today}-${number}"
+              done
+            fi
+            if [[ "${INPUT_PUBLISH}" == true && "${GITHUB_REF}" == refs/heads/main ]]; then
+              publish=true
+            elif [[ "${INPUT_PUBLISH}" == true ]]; then
+              echo "::warning::only main is published, this archive stays a workflow artifact"
+            fi
+          fi
+          [[ "${tag}" =~ ^atelier-[0-9A-Za-z._-]+$ ]] || { echo "::error::invalid version"; exit 1; }
+          {
+            echo "tag=${tag}"
+            echo "publish=${publish}"
+          } | tee -a "${GITHUB_OUTPUT}"
+          echo "RELEASE_VERSION=${tag#atelier-}" >> "${GITHUB_ENV}"
+      - name: Install the build packages
+        run: |
+          ./script/linux
+          echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+          # The commit shown by --version: the checkout belongs to another user than root.
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+      - uses: taiki-e/install-action@a6b2e2dcd845ddd7f509ce4f3ed3d922b80cc5d9 # v2.84.0
+        with:
+          tool: sccache
+      - name: Restore the compiled crates
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/sccache
+          key: atelier-release-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            atelier-release-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            atelier-release-
+      - name: Build
+        run: |
+          df -h "${GITHUB_WORKSPACE}" | tail -n 1
+          free -h
+          cargo build --release --locked --package zed --package cli
+      - name: Measure the cache
+        id: stats
+        if: always()
+        run: |
+          set -euo pipefail
+          sccache --show-stats
+          df -h "${GITHUB_WORKSPACE}" | tail -n 1
+          compiled="$(sccache --show-stats --stats-format json | jq '[.stats.cache_misses.counts[]] | add // 0')"
+          # The repository has 10 GB of cache: only store it again when it saves real time.
+          if [[ "${compiled}" -gt 150 ]]; then
+            echo "save=true" >> "${GITHUB_OUTPUT}"
+          fi
+          sccache --stop-server > /dev/null
+      - name: Store the compiled crates
+        if: always() && steps.stats.outputs.save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/sccache
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - name: Pack the archive, then start Atelier from it
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: atelier/build/package-release.sh "${TAG}" dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.version.outputs.tag }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    name: publish
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.tag }}
+          path: dist
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum --check atelier-linux-x86_64.tar.zst.sha256)
+          # gh keeps the release as a draft until both files are there, then publishes it.
+          gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" \
+            --title "Atelier ${TAG#atelier-}" --generate-notes --latest \
+            dist/atelier-linux-x86_64.tar.zst dist/atelier-linux-x86_64.tar.zst.sha256

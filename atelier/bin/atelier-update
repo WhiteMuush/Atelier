@@ -1,0 +1,222 @@
+#!/usr/bin/env bash
+# Installs the latest release of Atelier in ~/.local/atelier.app, only when you run it.
+set -euo pipefail
+
+readonly RELEASES_URL="${ATELIER_RELEASES_URL:-https://github.com/WhiteMuush/Atelier/releases}"
+readonly ARCHIVE="atelier-linux-x86_64.tar.zst"
+readonly APP_DIR="${ATELIER_APP_DIR:-${HOME}/.local/atelier.app}"
+readonly PREVIOUS_DIR="${APP_DIR}.previous"
+readonly BIN_DIR="${HOME}/.local/bin"
+readonly DESKTOP_FILE="${HOME}/.local/share/applications/dev.atelier.Atelier.desktop"
+
+STAGING=""
+
+usage() {
+    cat <<'HELP'
+Usage: atelier-update [--check | --rollback]
+
+Downloads the latest release of Atelier, verifies it and installs it.
+The version it replaces is kept beside it.
+
+  --check      Only say which version is installed and which one is available
+  --rollback   Return to the version that was active before the last update
+  --help       Show this help
+HELP
+}
+
+die() {
+    printf 'atelier-update: %s\n' "$1" >&2
+    exit 1
+}
+
+require_tools() {
+    local tool missing=()
+    for tool in curl zstd tar sha256sum flock; do
+        command -v "${tool}" > /dev/null || missing+=("${tool}")
+    done
+    [[ "${#missing[@]}" -eq 0 ]] || die "missing: ${missing[*]}. Install it with your package manager."
+}
+
+# The first argument is the path under the releases URL, the others are curl options.
+fetch() {
+    local path="$1"
+    shift
+    # A connection below 1 kB/s for a minute is a dead one.
+    curl --fail --location --show-error --proto "=${RELEASES_URL%%:*}" \
+        --connect-timeout 15 --speed-limit 1000 --speed-time 60 "$@" "${RELEASES_URL}/${path}"
+}
+
+version_of() {
+    if [[ -f "$1/share/atelier/version" ]]; then
+        cat "$1/share/atelier/version"
+    elif [[ -d "$1" ]]; then
+        printf 'unknown (built before atelier-update)\n'
+    else
+        printf 'none\n'
+    fi
+}
+
+# Follows the redirect of the "latest" page: no API, so no rate limit and no JSON to parse.
+latest_release() {
+    local url tag
+    url="$(fetch latest --silent --head --output /dev/null --write-out '%{url_effective}')" \
+        || die "cannot reach ${RELEASES_URL}. Nothing was changed."
+    tag="${url##*/}"
+    [[ "${tag}" =~ ^atelier-[0-9A-Za-z._-]+$ ]] || die "no release found at ${RELEASES_URL}. Nothing was changed."
+    printf '%s\n' "${tag}"
+}
+
+is_running_from() {
+    local target dir
+    dir="$(realpath -m -- "$1")"
+    while read -r target; do
+        [[ "${target}" != "${dir}/"* ]] || return 0
+    done < <(readlink /proc/[0-9]*/exe 2> /dev/null)
+    return 1
+}
+
+take_lock() {
+    local parent
+    parent="$(dirname "${APP_DIR}")"
+    mkdir -p "${parent}"
+    exec 9< "${parent}"
+    flock --nonblock 9 || die "another atelier-update is running."
+}
+
+remove_staging() {
+    [[ -z "${STAGING}" ]] || rm -rf "${STAGING:?}"
+}
+
+# Beside the app: a rename is only atomic inside one file system.
+prepare_staging() {
+    local parent
+    parent="$(dirname "${APP_DIR}")"
+    # Left by a run that was killed: the lock proves that nobody uses it any more.
+    find "${parent}" -maxdepth 1 -type d -name '.atelier-update.*' -exec rm -rf {} +
+    STAGING="$(mktemp -d "${parent}/.atelier-update.XXXXXX")"
+}
+
+download() {
+    local tag="$1" expected actual progress=--silent
+    [[ ! -t 2 ]] || progress=--progress-bar
+    printf 'Downloading %s\n' "${tag}"
+    fetch "download/${tag}/${ARCHIVE}.sha256" --silent --output "${STAGING}/${ARCHIVE}.sha256" \
+        || die "cannot download the checksum of ${tag}. Nothing was changed."
+    fetch "download/${tag}/${ARCHIVE}" "${progress}" --output "${STAGING}/${ARCHIVE}" \
+        || die "the download of ${tag} failed. Nothing was changed."
+    read -r expected _ < "${STAGING}/${ARCHIVE}.sha256" || true
+    read -r actual _ < <(sha256sum "${STAGING}/${ARCHIVE}")
+    [[ -n "${expected}" && "${expected}" == "${actual}" ]] \
+        || die "the checksum of ${tag} is wrong, the download is damaged. Nothing was changed."
+}
+
+unpack() {
+    local tag="$1" new="${STAGING}/atelier.app" program missing
+    tar -I zstd -xf "${STAGING}/${ARCHIVE}" -C "${STAGING}" || die "cannot unpack ${tag}. Nothing was changed."
+    for program in bin/atelier bin/atelier-update libexec/atelier-editor; do
+        [[ -x "${new}/${program}" ]] || die "${tag} has no ${program}, it cannot be installed. Nothing was changed."
+    done
+    missing="$(ldd "${new}/libexec/atelier-editor" 2> /dev/null | grep 'not found' || true)"
+    [[ -z "${missing}" ]] || die "${tag} needs libraries this system does not have. Nothing was changed.
+${missing}"
+    "${new}/bin/atelier" --version > /dev/null || die "${tag} does not start on this system. Nothing was changed."
+    printf '%s\n' "${tag}" > "${new}/share/atelier/version"
+}
+
+# Gives each directory the name of the other in one step, so there is always a complete app at
+# both names. mv does it since coreutils 9.5; before, Perl makes the same system call:
+# 316 is renameat2 on x86_64, -100 the current directory, 2 RENAME_EXCHANGE.
+exchange() {
+    mv --exchange --no-target-directory "$1" "$2" 2> /dev/null \
+        || perl -e 'exit(syscall(316, -100, $ARGV[0], -100, $ARGV[1], 2) != 0)' "$1" "$2" 2> /dev/null
+}
+
+activate() {
+    local new="${STAGING}/atelier.app"
+    if [[ ! -e "${APP_DIR}" ]]; then
+        mv --no-target-directory "${new}" "${APP_DIR}"
+        return
+    fi
+    trap '' INT TERM HUP
+    exchange "${new}" "${APP_DIR}" || die "cannot swap the two versions on this file system. Nothing was changed."
+    # The new version is active, and ${new} now holds the one it replaced.
+    if [[ -e "${PREVIOUS_DIR}" ]]; then
+        mv --no-target-directory "${PREVIOUS_DIR}" "${STAGING}/older"
+    fi
+    mv --no-target-directory "${new}" "${PREVIOUS_DIR}"
+    trap - INT TERM HUP
+}
+
+# Only adds what is missing: a link or a menu entry you changed stays as it is.
+add_entry_points() {
+    local name
+    mkdir -p "${BIN_DIR}" "$(dirname "${DESKTOP_FILE}")"
+    for name in atelier atelier-update; do
+        [[ -e "${BIN_DIR}/${name}" || -L "${BIN_DIR}/${name}" ]] || ln -s "${APP_DIR}/bin/${name}" "${BIN_DIR}/${name}"
+    done
+    if [[ ! -e "${DESKTOP_FILE}" ]]; then
+        sed -e "s|@BIN@|${APP_DIR}/bin/atelier|g" \
+            -e "s|@ICON@|${APP_DIR}/share/icons/hicolor/512x512/apps/atelier.png|g" \
+            "${APP_DIR}/share/atelier/atelier.desktop.in" > "${DESKTOP_FILE}"
+    fi
+}
+
+say_reopen() {
+    if is_running_from "${PREVIOUS_DIR}"; then
+        printf 'Atelier is open and still runs the version it was started with: close it and reopen it.\n'
+    fi
+}
+
+update() {
+    local mode="$1" installed latest
+    installed="$(version_of "${APP_DIR}")"
+    latest="$(latest_release)"
+    printf 'Installed: %s\nAvailable: %s\n' "${installed}" "${latest}"
+    if [[ "${installed}" == "${latest}" ]]; then
+        printf 'Atelier is up to date.\n'
+        return
+    fi
+    if [[ "${mode}" == check ]]; then
+        printf 'To install it: atelier-update\n'
+        return
+    fi
+    if is_running_from "${PREVIOUS_DIR}"; then
+        die "Atelier is open and still runs from the previous version, which this update would delete.
+Close it, then run atelier-update again. Nothing was changed."
+    fi
+    take_lock
+    prepare_staging
+    download "${latest}"
+    unpack "${latest}"
+    activate
+    add_entry_points
+    printf '%s is installed.\n' "${latest}"
+    [[ ! -d "${PREVIOUS_DIR}" ]] || printf 'To return to the previous version: atelier-update --rollback\n'
+    say_reopen
+}
+
+rollback() {
+    [[ -d "${PREVIOUS_DIR}" ]] || die "there is no previous version to return to. Nothing was changed."
+    take_lock
+    # A version built before this command would leave no way to update again.
+    [[ -x "${PREVIOUS_DIR}/bin/atelier-update" ]] \
+        || install -m 755 "${APP_DIR}/bin/atelier-update" "${PREVIOUS_DIR}/bin/atelier-update"
+    exchange "${PREVIOUS_DIR}" "${APP_DIR}" || die "cannot swap the two versions on this file system. Nothing was changed."
+    printf 'Active version: %s\nKept beside it: %s\n' "$(version_of "${APP_DIR}")" "$(version_of "${PREVIOUS_DIR}")"
+    say_reopen
+}
+
+main() {
+    [[ $# -le 1 ]] || { usage >&2; exit 2; }
+    require_tools
+    trap remove_staging EXIT
+    case "${1:-}" in
+        "") update install ;;
+        --check) update check ;;
+        --rollback) rollback ;;
+        -h | --help) usage ;;
+        *) usage >&2; exit 2 ;;
+    esac
+}
+
+main "$@"

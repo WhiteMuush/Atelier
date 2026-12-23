@@ -73,6 +73,8 @@ actions!(
         ShowMap,
         /// Shows the pipeline diagram at its normal size again.
         ResetZoom,
+        /// Runs atelier-update in a terminal: it installs the latest release of Atelier.
+        UpdateAtelier,
     ]
 );
 
@@ -110,6 +112,7 @@ pub fn init(cx: &mut App) {
         });
         workspace.register_action(open_tool);
         workspace.register_action(show_pipeline);
+        workspace.register_action(update_atelier);
         workspace.register_action(|workspace, _: &ShowMap, window, cx| {
             show_map(workspace, None, window, cx)
         });
@@ -137,6 +140,47 @@ pub fn init(cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// The update command installed next to the editor: `<app>/bin/atelier-update`. An editor
+/// started from `target/` has none.
+fn update_command() -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?;
+    let command = executable.parent()?.parent()?.join("bin/atelier-update");
+    command.is_file().then_some(command)
+}
+
+fn update_atelier(
+    workspace: &mut Workspace,
+    _: &UpdateAtelier,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    // The terminal of a remote project would run the update on the remote machine.
+    let is_local = workspace.project().read(cx).is_local();
+    let Some(command) = update_command().filter(|_| is_local) else {
+        let message = "To update Atelier, run atelier-update in a terminal of this computer.";
+        drop(window.prompt(gpui::PromptLevel::Info, message, None, &["OK"], cx));
+        return;
+    };
+    let command = probes::shell_quote(&command.to_string_lossy());
+    let spawn = SpawnInTerminal {
+        id: TaskId("atelier-update".into()),
+        full_label: "Update Atelier".into(),
+        label: "Update Atelier".into(),
+        command: Some(command.clone()),
+        command_label: command,
+        use_new_terminal: true,
+        reveal: RevealStrategy::Always,
+        reveal_target: RevealTarget::Dock,
+        hide: HideStrategy::Never,
+        shell: Shell::System,
+        show_summary: true,
+        show_command: true,
+        show_rerun: true,
+        ..Default::default()
+    };
+    workspace.spawn_in_terminal(spawn, window, cx).detach();
 }
 
 fn show_pipeline(

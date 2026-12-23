@@ -13301,8 +13301,7 @@ impl ThreadView {
     fn render_zed_payment_required_error(&self, cx: &mut Context<Self>) -> Callout {
         const ERROR_MESSAGE: &str =
             "You reached your free usage limit. Upgrade to Atelier Pro for more prompts.";
-        const DELTA_PLAN_ERROR_MESSAGE: &str =
-            "Your organization is on a Delta plan. Create a new organization to subscribe to Atelier.";
+        const DELTA_PLAN_ERROR_MESSAGE: &str = "Your organization is on a Delta plan. Create a new organization to subscribe to Atelier.";
 
         let is_on_delta_plan = matches!(
             self.thread
