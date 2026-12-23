@@ -418,6 +418,22 @@ pub struct Metrics {
     pub columns: usize,
 }
 
+impl Metrics {
+    pub fn scaled(self, zoom: f32) -> Self {
+        Self {
+            card_w: self.card_w * zoom,
+            card_h: self.card_h * zoom,
+            gap: self.gap * zoom,
+            header: self.header * zoom,
+            zone_gap: self.zone_gap * zoom,
+            row_gap: self.row_gap * zoom,
+            padding: self.padding * zoom,
+            arc_room: self.arc_room * zoom,
+            columns: self.columns,
+        }
+    }
+}
+
 /// The scroll offset that brings the focused cards to the middle of a `(width, height)` view,
 /// or their top-left corner in view when they do not fit.
 pub fn offset_to_focus(rects: &[Rect], focus: &[bool], view: (f32, f32)) -> (f32, f32) {

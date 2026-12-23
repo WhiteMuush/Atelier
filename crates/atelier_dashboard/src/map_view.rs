@@ -15,7 +15,7 @@ use gpui::{
     WeakEntity, canvas, point, px, quad, size,
 };
 use task::{HideStrategy, RevealStrategy, RevealTarget, Shell, SpawnInTerminal, TaskId};
-use ui::{Tooltip, prelude::*};
+use ui::{Tooltip, prelude::*, utils::WithRemSize};
 use util::ResultExt as _;
 use workspace::{ModalView, OpenOptions, Workspace};
 
@@ -26,7 +26,7 @@ use crate::{
     map::{self, Input, Layer, Map, Node, Status, Target},
     map_scope::{self, Scope},
     motion,
-    pan::Pan,
+    pan::{self, Pan},
     pipeline,
     pipeline_view::bezier,
     probes::{self, Snapshot},
@@ -74,6 +74,7 @@ pub struct MapModal {
     agents: Option<(Entity<AgentMap>, Subscription)>,
     /// The map shows the AI sessions instead of the project. Remembered for each project.
     showing_agents: bool,
+    zoom: f32,
     /// The tool the map was opened from: its cards stand out until "Whole chain".
     tool: Option<Tool>,
     /// The view still has to move to the cards of `tool`.
@@ -305,6 +306,7 @@ impl MapModal {
             linked: Vec::new(),
             agents: None,
             showing_agents: false,
+            zoom: 1.,
             tool,
             centering: tool.is_some(),
             complete: false,
@@ -677,11 +679,29 @@ impl MapModal {
         }
         self.centering = false;
         if let Some(focus) = map.focus(tool) {
-            let (rects, ..) = map.layout(METRICS);
+            let (rects, ..) = map.layout(METRICS.scaled(self.zoom));
             let view = (f32::from(view.width), f32::from(view.height));
             let (x, y) = map::offset_to_focus(&rects, &focus, view);
             self.scroll.set_offset(point(px(x), px(y)));
         }
+    }
+
+    fn zoom_with_wheel(&mut self, event: &gpui::ScrollEvent, cx: &mut Context<Self>) {
+        if !event.modifiers.secondary(cx) {
+            return;
+        }
+        // Past the bounds too: the wheel must not start scrolling while Ctrl is held.
+        cx.stop_propagation();
+        let zoom = pan::zoom_after(self.zoom, &event.delta);
+        if zoom == self.zoom {
+            return;
+        }
+        let cursor = event.position - self.scroll.bounds().origin;
+        let ratio = zoom / self.zoom;
+        self.scroll
+            .set_offset(pan::offset_after_zoom(self.scroll.offset(), cursor, ratio));
+        self.zoom = zoom;
+        cx.notify();
     }
 
     fn render_empty(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -728,7 +748,7 @@ impl MapModal {
     }
 
     fn render_map(&self, map: &Map, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let (rects, width, height) = map.layout(METRICS);
+        let (rects, width, height) = map.layout(METRICS.scaled(self.zoom));
         let elapsed = self.opened.elapsed().as_secs_f32();
         window.request_animation_frame();
         let colors = cx.theme().colors();
@@ -801,7 +821,7 @@ impl MapModal {
                 )
             } else {
                 let (start, end) = (corner(from, out_at, 0.), corner(to, in_at, 0.));
-                let arc = px(METRICS.arc_room * 0.8 + (from.y - to.y).max(0.));
+                let arc = px(METRICS.arc_room * self.zoom * 0.8 + (from.y - to.y).max(0.));
                 (
                     start,
                     start - point(px(0.), arc),
@@ -949,7 +969,7 @@ impl MapModal {
                     let network = node.target != Target::None;
                     let header = h_flex()
                         .id(("map-zone", index))
-                        .h(px(METRICS.header))
+                        .h(px(METRICS.header * self.zoom))
                         .px_2()
                         .gap_1p5()
                         .rounded_t_md()
@@ -1148,10 +1168,23 @@ impl MapModal {
             .child(
                 div()
                     .relative()
+                    .min_w_full()
+                    .min_h_full()
+                    .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
+                        this.zoom_with_wheel(event, cx)
+                    }))
                     .w(px(width))
                     .h(px(height))
                     .child(flows_layer)
-                    .children(items)
+                    .child(
+                        // Text, icons and paddings are in rems: scaling them follows the cards.
+                        WithRemSize::new(window.rem_size() * self.zoom)
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .children(items),
+                    )
                     .child(focus_layer),
             )
             .into_any_element()
