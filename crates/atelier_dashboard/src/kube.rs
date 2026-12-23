@@ -242,6 +242,7 @@ mod tests {
             container: Some("api".into()),
             port: Some(8080),
             created: Some("2026-12-15T10:00:00Z".into()),
+            release: None,
         }
     }
 

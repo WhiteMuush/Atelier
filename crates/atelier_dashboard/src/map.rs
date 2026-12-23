@@ -519,6 +519,14 @@ const MONITORING: [&str; 7] = [
     "zabbix",
 ];
 
+/// Helm names a release's chart `name-version`: `traefik` must not match `traefik-crd-1.0`.
+pub fn is_release_of(release_chart: &str, chart: &str) -> bool {
+    release_chart
+        .strip_prefix(chart)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+}
+
 pub fn build(input: Input) -> Map {
     let mut map = Map::default();
     let source = input
@@ -1029,12 +1037,7 @@ pub fn build(input: Input) -> Map {
         };
         runtime_images.push(chart.clone());
         for (project_chart, node) in &chart_nodes {
-            // Helm names a release's chart `name-version`: `traefik` must not match `traefik-crd-1.0`.
-            let same = chart
-                .strip_prefix(&project_chart.name)
-                .and_then(|rest| rest.strip_prefix('-'))
-                .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()));
-            if same {
+            if is_release_of(chart, &project_chart.name) {
                 map.link(*node, index);
             }
         }
@@ -1179,6 +1182,7 @@ mod tests {
                 container: None,
                 port: None,
                 created: None,
+                release: None,
             }],
             releases: vec![release("shop", "shop-0.1.0", "failed")],
             charts: Vec::new(),
