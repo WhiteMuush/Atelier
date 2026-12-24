@@ -1,6 +1,6 @@
 //! The instructions Atelier adds to the AI agent's own at every new session.
 
-use std::fmt::Write as _;
+use std::{fmt::Write as _, path::Path};
 
 use crate::skills::Skill;
 
@@ -75,34 +75,38 @@ pub fn instructions(input: &ContextInput) -> String {
     if let Some((relevant, others)) = input.skills
         && !(relevant.is_empty() && others.is_empty())
     {
-        text.push_str(
-            "\n## Atelier DevOps skills\n\n\
-             Atelier ships DevOps skills: Markdown guides with conventions and checklists. When a \
-             task matches a skill, read its SKILL.md before you answer or write code, and follow \
-             it. Read only the skills the task needs.\n",
-        );
-        if !relevant.is_empty() {
-            text.push_str("\nMatching this project:\n\n");
-            list_skills(&mut text, relevant);
+        text.push_str("\n## Atelier DevOps skills\n\n");
+        if let Some(folder) = relevant.iter().chain(others).find_map(skills_folder) {
+            let _ = writeln!(
+                text,
+                "Short guides, in `{}/<name>/SKILL.md`. Open one only when the task needs it, \
+                 then only the file it names for that task. Copy its templates with `cp` and edit \
+                 the copy, instead of reading or rewriting them.",
+                folder.display()
+            );
         }
+        if !relevant.is_empty() {
+            text.push_str("\nFor this project:\n\n");
+            for skill in relevant {
+                let _ = writeln!(
+                    text,
+                    "- {}: {}",
+                    skill.name,
+                    first_sentence(&skill.description)
+                );
+            }
+        }
+        // This text is sent with every session: the names are enough to choose.
         if !others.is_empty() {
-            text.push_str("\nOthers:\n\n");
-            list_skills(&mut text, others);
+            let names: Vec<&str> = others.iter().map(|skill| skill.name.as_str()).collect();
+            let _ = writeln!(text, "\nAlso available: {}.", names.join(", "));
         }
     }
     text
 }
 
-fn list_skills(text: &mut String, skills: &[Skill]) {
-    for skill in skills {
-        let description = first_sentence(&skill.description);
-        let _ = writeln!(
-            text,
-            "- {} ({}): {description}",
-            skill.name,
-            skill.path.display()
-        );
-    }
+fn skills_folder(skill: &Skill) -> Option<&Path> {
+    skill.path.parent()?.parent()
 }
 
 // Descriptions end with long trigger lists; the first sentence is enough to choose.
@@ -150,21 +154,24 @@ mod tests {
     }
 
     #[test]
-    fn lists_matching_skills_first_with_their_path() {
+    fn describes_matching_skills_and_only_names_the_others() {
         let relevant = [skill(
             "helm-chart-builder",
             "Use for Helm charts. Also triggers on helm.",
         )];
-        let others = [skill("docker-guide", "Docker best practices")];
+        let others = [
+            skill("docker-guide", "Docker best practices"),
+            skill("metrics-setup", "Metric design"),
+        ];
         let text = instructions(&ContextInput {
             skills: Some((&relevant, &others)),
             ..Default::default()
         });
-        let helm = text
-            .find("- helm-chart-builder (/app/skills/helm-chart-builder/SKILL.md): Use for Helm charts.\n")
-            .expect("helm skill listed");
-        let docker = text.find("- docker-guide").expect("docker skill listed");
-        assert!(helm < docker);
+        assert!(text.contains("- helm-chart-builder: Use for Helm charts.\n"));
+        assert!(text.contains("Also available: docker-guide, metrics-setup.\n"));
+        assert_eq!(text.matches("/app/skills").count(), 1);
+        assert!(text.contains("`/app/skills/<name>/SKILL.md`"));
+        assert!(!text.contains("Docker best practices"));
         assert!(!text.contains("Also triggers"));
         assert!(!text.contains("current Kubernetes context is production"));
     }
