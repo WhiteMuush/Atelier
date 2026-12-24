@@ -10359,7 +10359,9 @@ impl Render for Workspace {
         let project_tabs = self
             .multi_workspace()
             .and_then(|multi_workspace| multi_workspace.upgrade())
-            .and_then(|multi_workspace| project_tabs::render(&multi_workspace, cx));
+            .and_then(|multi_workspace| {
+                project_tabs::render(&multi_workspace, &self.project_group_key(cx), cx)
+            });
 
         let pad_center_pane = self.centered_layout
             && self.center.panes().len() == 1

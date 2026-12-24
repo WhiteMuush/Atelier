@@ -57,14 +57,19 @@ fn open(
     }
 }
 
-pub(crate) fn render(multi_workspace: &Entity<MultiWorkspace>, cx: &App) -> Option<AnyElement> {
+/// `active` comes from the caller: the workspace that draws the tabs is being updated, so reading
+/// it again from here would panic.
+pub(crate) fn render(
+    multi_workspace: &Entity<MultiWorkspace>,
+    active: &ProjectGroupKey,
+    cx: &App,
+) -> Option<AnyElement> {
     let this = multi_workspace.read(cx);
     let keys = this.project_group_keys();
     if keys.len() < 2 || !this.multi_workspace_enabled(cx) {
         return None;
     }
-    let active = this.project_group_key_for_workspace(this.workspace(), cx);
-    let active_index = keys.iter().position(|key| *key == active);
+    let active_index = keys.iter().position(|key| key == active);
     let last = keys.len() - 1;
     let tabs = keys.into_iter().enumerate().map(|(index, key)| {
         let name = key.display_name(&HashMap::default());
