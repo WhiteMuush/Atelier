@@ -61,7 +61,7 @@ of the resources and acts on them:
 
 | Tab         | What it does                                                                |
 | ----------- | --------------------------------------------------------------------------- |
-| Kubernetes  | Workloads, scale, set image, delete, tracked port-forwards, live manifests |
+| Kubernetes  | Workloads, resources and suggestions, scale, port-forwards, live manifests   |
 | Terraform   | State by module, stored plan, guarded apply, workspaces, `validate`         |
 | Ansible     | Inventory by group, playbooks with a per-host recap, ad-hoc, SSH, lint      |
 | Docker      | Containers (logs, shell, restart), compose, images, with Docker or Podman   |
@@ -70,6 +70,21 @@ of the resources and acts on them:
 | Agents      | The AI agent panel, with DevOps context and bundled skills                  |
 
 <img src="atelier/assets/readme/demo-tools.webp" width="100%" alt="Opening the tools launcher and picking the Terraform panel, which lists the state by module" />
+
+### Cluster resources
+
+"Resources" in the Kubernetes tab (or the command "atelier dashboard: show
+cluster") opens what the cluster has and what could be better:
+
+- CPU and memory of every node and application: what is reserved, what is used
+- Pods with their restarts, scheduled jobs, autoscalers and volumes
+- Suggestions from written rules, each with its reason: what is broken, what is
+  fragile, what is unsafe, what is wasted
+- One click to open the manifest, or to hand the suggestion to the agent
+
+It only reads. The real use needs
+[metrics-server](https://github.com/kubernetes-sigs/metrics-server) in the
+cluster, and an account limited to one namespace sees that namespace.
 
 ### Production guard
 

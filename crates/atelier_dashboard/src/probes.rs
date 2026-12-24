@@ -816,7 +816,7 @@ fn is_rancher_proxy(server: &str) -> bool {
     server.contains("/k8s/clusters/")
 }
 
-fn is_forbidden(message: &str) -> bool {
+pub fn is_forbidden(message: &str) -> bool {
     message.contains("(Forbidden)") || message.contains(" is forbidden: ")
 }
 

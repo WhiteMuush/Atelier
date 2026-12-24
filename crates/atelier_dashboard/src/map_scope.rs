@@ -14,7 +14,7 @@ use crate::{
 };
 
 /// How deep manifests are searched, as deep as the charts.
-const MANIFEST_DEPTH: usize = 4;
+pub const MANIFEST_DEPTH: usize = 4;
 
 #[derive(Default)]
 struct Project {
@@ -235,6 +235,11 @@ fn remote_slug(config: &str) -> Option<String> {
 }
 
 fn read_manifests(dir: &Path, depth: usize, manifests: &mut Vec<Manifest>) {
+    each_yaml(dir, depth, &mut |_, text| parse_manifests(text, manifests));
+}
+
+/// Calls `read` with every YAML file of a project, down to `depth` folders.
+pub fn each_yaml(dir: &Path, depth: usize, read: &mut dyn FnMut(&Path, &str)) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -245,13 +250,13 @@ fn read_manifests(dir: &Path, depth: usize, manifests: &mut Vec<Manifest>) {
         };
         if kind.is_dir() {
             if depth > 1 && !name.starts_with('.') && name != "node_modules" && name != "target" {
-                read_manifests(&entry.path(), depth - 1, manifests);
+                each_yaml(&entry.path(), depth - 1, read);
             }
         } else if kind.is_file()
             && (name.ends_with(".yaml") || name.ends_with(".yml"))
             && let Ok(text) = std::fs::read_to_string(entry.path())
         {
-            parse_manifests(&text, manifests);
+            read(&entry.path(), &text);
         }
     }
 }
