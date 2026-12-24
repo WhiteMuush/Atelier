@@ -33,8 +33,12 @@ clippy:
 fmt:
     {{ box }} cargo fmt --package {{ crate }}
 
+# License texts of every library, shown in the editor and shipped with it
+licenses:
+    if [ ! -s assets/licenses.md ] || [ Cargo.lock -nt assets/licenses.md ]; then {{ box }} ./script/generate-licenses; fi
+
 # Release build of the editor (long: about an hour the first time)
-build:
+build: licenses
     {{ box }} nice -n 10 cargo build --release --package zed --package cli --jobs {{ jobs }}
 
 # shellcheck every Atelier script

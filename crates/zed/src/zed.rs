@@ -232,10 +232,18 @@ pub fn init(cx: &mut App) {
     }
 
     cx.on_action(|_: &zed_actions::OpenLicenses, cx| {
+        // The file is generated for releases: a build made without it must not crash here.
+        let licenses = if Assets::get("licenses.md").is_some() {
+            asset_str::<Assets>("licenses.md")
+        } else {
+            Cow::Borrowed(
+                "This build has no list of licenses. Run `script/generate-licenses`, then build again.",
+            )
+        };
         with_active_or_new_workspace(cx, |workspace, window, cx| {
             open_bundled_file(
                 workspace,
-                asset_str::<Assets>("licenses.md"),
+                licenses,
                 "Open Source License Attribution",
                 "Markdown",
                 window,

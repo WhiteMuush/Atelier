@@ -110,7 +110,8 @@ jobs:
           git config --global --add safe.directory "${GITHUB_WORKSPACE}"
       - uses: taiki-e/install-action@a6b2e2dcd845ddd7f509ce4f3ed3d922b80cc5d9 # v2.84.0
         with:
-          tool: sccache
+          # The version script/generate-licenses asks for.
+          tool: sccache,cargo-about@0.8.2
       - name: Restore the compiled crates
         id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -120,6 +121,9 @@ jobs:
           restore-keys: |
             atelier-release-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
             atelier-release-
+      # Before the build, which puts the list in the editor (Help, View Dependency Licenses).
+      - name: List the licenses of the libraries
+        run: ./script/generate-licenses
       - name: Build
         run: |
           df -h "${GITHUB_WORKSPACE}" | tail -n 1

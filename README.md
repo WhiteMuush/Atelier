@@ -170,7 +170,9 @@ Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) and the
 ## License
 
 Free software under [GPL-3.0-or-later](LICENSE-GPL), with some components
-under [Apache-2.0](LICENSE-APACHE) as marked in their crates.
+under [Apache-2.0](LICENSE-APACHE) as marked in their crates. Every release
+contains these texts and the licenses of its libraries, in
+`~/.local/atelier.app/share/atelier/licenses`.
 
 Atelier is an independent editor built from the source code of the
 [Zed](https://github.com/zed-industries/zed) code editor by Zed Industries,

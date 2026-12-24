@@ -65,6 +65,8 @@ jobs:
           persist-credentials: false
       - name: Shell scripts
         run: shellcheck -x -P SCRIPTDIR atelier/install.sh atelier/bin/* atelier/lib/*.sh atelier/build/*.sh
+      - name: License of each crate
+        run: ./script/check-licenses
       - name: Update command
         run: atelier/build/test-update.sh
       - name: Rust formatting
