@@ -7,6 +7,9 @@ mod ansible;
 mod ansible_project;
 mod ansible_view;
 mod ci;
+mod cluster;
+mod cluster_advice;
+mod cluster_view;
 mod commands;
 mod container_files;
 mod docker;
@@ -78,6 +81,8 @@ actions!(
         ShowPipeline,
         /// Shows the map of the project's whole DevOps chain, with what to fix, add or remove.
         ShowMap,
+        /// Shows what the nodes and the applications of the cluster use, and what to improve.
+        ShowCluster,
         /// Shows the pipeline diagram at its normal size again.
         ResetZoom,
         /// Runs atelier-update in a terminal: it installs the latest release of Atelier.
@@ -128,6 +133,7 @@ pub fn init(cx: &mut App) {
         workspace.register_action(|workspace, _: &ShowMap, window, cx| {
             show_map(workspace, None, None, window, cx)
         });
+        workspace.register_action(show_cluster);
         workspace.register_action(|workspace, action: &ShowToolMap, window, cx| {
             show_map(workspace, Some(action.tool), Some(false), window, cx)
         });
@@ -210,6 +216,24 @@ fn show_pipeline(
     });
 }
 
+fn show_cluster(
+    workspace: &mut Workspace,
+    _: &ShowCluster,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(state) = devops_state(workspace, cx) else {
+        return;
+    };
+    let Some(root) = state.read(cx).root(cx) else {
+        return;
+    };
+    let handle = cx.weak_entity();
+    workspace.toggle_modal(window, cx, |_, cx| {
+        cluster_view::ClusterModal::new(handle, state, root, cx)
+    });
+}
+
 /// `agents`: the AI sessions rather than the project, or what was shown last time.
 fn show_map(
     workspace: &mut Workspace,
@@ -289,6 +313,8 @@ pub struct DashboardPanel {
     port_forwards: Vec<kube_actions::RunningForward>,
     next_forward_id: usize,
     images_open: bool,
+    /// The panel is on screen.
+    active: bool,
     terraform: terraform_view::TerraformView,
     ansible: ansible_view::AnsibleView,
     parked_views: HashMap<PathBuf, (terraform_view::TerraformView, ansible_view::AnsibleView)>,
@@ -306,6 +332,7 @@ impl DashboardPanel {
             anyhow::Ok(cx.new(|cx| {
                 cx.observe(&state, |this: &mut Self, state, cx| {
                     this.follow_project(state.read(cx).shown_root().map(Path::to_path_buf));
+                    this.read_cluster(cx);
                     cx.notify();
                 })
                 .detach();
@@ -322,6 +349,7 @@ impl DashboardPanel {
                     port_forwards: Vec::new(),
                     next_forward_id: 0,
                     images_open: false,
+                    active: false,
                     terraform: Default::default(),
                     ansible: Default::default(),
                     parked_views: HashMap::new(),
@@ -365,6 +393,15 @@ impl DashboardPanel {
         (terraform, ansible)
     }
 
+    /// Only for the Kubernetes tab on screen: every state change comes here.
+    fn read_cluster(&self, cx: &mut Context<Self>) {
+        if self.active && self.state.read(cx).visible_tool() == Some(Tool::Kubernetes) {
+            self.state.update(cx, |state, cx| {
+                state.read_cluster(cluster_view::READ_EVERY, cx)
+            });
+        }
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.state.update(cx, |state, cx| state.refresh(cx));
     }
@@ -401,30 +438,7 @@ impl DashboardPanel {
     }
 
     fn run_in_terminal(&mut self, command: String, window: &mut Window, cx: &mut Context<Self>) {
-        let root = self.state.read(cx).root(cx);
-        let spawn = SpawnInTerminal {
-            id: TaskId(format!("atelier-dashboard: {command}")),
-            full_label: command.clone(),
-            label: command.clone(),
-            command: Some(command.clone()),
-            command_label: command,
-            env: root
-                .as_deref()
-                .and_then(probes::kubeconfig_env)
-                .into_iter()
-                .collect(),
-            cwd: root,
-            use_new_terminal: true,
-            allow_concurrent_runs: true,
-            reveal: RevealStrategy::Always,
-            reveal_target: RevealTarget::Dock,
-            hide: HideStrategy::Never,
-            shell: Shell::System,
-            show_summary: true,
-            show_command: true,
-            show_rerun: true,
-            ..Default::default()
-        };
+        let spawn = terminal_task(command, self.state.read(cx).root(cx));
         match self.workspace.update(cx, |workspace, cx| {
             workspace.spawn_in_terminal(spawn, window, cx)
         }) {
@@ -790,6 +804,13 @@ impl DashboardPanel {
             )
             .into_any_element(),
         ];
+        let report = self
+            .state
+            .read(cx)
+            .cluster
+            .clone()
+            .filter(|report| report.cluster.context == kubernetes.context.as_ref() as &str);
+        rows.push(self.render_cluster_summary(report.as_deref(), cx));
         rows.extend(self.render_port_forwards(cx));
         if let (Some(manifest), Ok(workloads)) = (&manifest, &kubernetes.workloads) {
             rows.extend(self.render_manifest_state(manifest, workloads, &kubernetes.namespace));
@@ -818,15 +839,68 @@ impl DashboardPanel {
                 current_namespace = Some(&workload.namespace);
                 rows.push(group_heading(workload.namespace.clone()));
             }
-            rows.push(self.render_workload(&kubernetes.context, workload, cx));
+            rows.push(self.render_workload(&kubernetes.context, workload, report.as_deref(), cx));
         }
         (header_actions, rows)
+    }
+
+    /// Opens the Cluster window, and says in one line whether it is worth it.
+    fn render_cluster_summary(
+        &self,
+        report: Option<&state::ClusterReport>,
+        cx: &App,
+    ) -> AnyElement {
+        let state = self.state.read(cx);
+        let (color, detail) = match report {
+            Some(report) => {
+                let broken = report
+                    .advice
+                    .iter()
+                    .filter(|advice| advice.level == cluster_advice::Level::Error)
+                    .count();
+                let color = if broken > 0 {
+                    Color::Error
+                } else if report.advice.is_empty() {
+                    Color::Success
+                } else {
+                    Color::Accent
+                };
+                let mut parts = Vec::new();
+                if broken > 0 {
+                    parts.push(format!("{broken} broken"));
+                }
+                parts.push(format!("{} suggestions", report.advice.len()));
+                if let Some(memory) = report.cluster.used().and_then(|used| {
+                    cluster_advice::percent(used.memory, report.cluster.allocatable().memory)
+                }) {
+                    parts.push(format!("memory {memory}%"));
+                }
+                (Some(color), parts.join(" · "))
+            }
+            None if state.reading_cluster => (None, "Reading the cluster…".to_string()),
+            None => match &state.cluster_error {
+                Some(error) => (Some(Color::Error), error.to_string()),
+                None => (None, "CPU, memory and suggestions".to_string()),
+            },
+        };
+        row("kubernetes-resources", color, "Resources", detail)
+            .tooltip(Tooltip::text(
+                "Open what the nodes and the applications use, and what to improve",
+            ))
+            .end_slot(
+                Icon::new(IconName::ArrowUpRight)
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
+            )
+            .on_click(|_, window, cx| window.dispatch_action(ShowCluster.boxed_clone(), cx))
+            .into_any_element()
     }
 
     fn render_workload(
         &self,
         context: &SharedString,
         workload: &probes::Workload,
+        report: Option<&state::ClusterReport>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = format!(
@@ -835,8 +909,32 @@ impl DashboardPanel {
             workload.kind.resource(),
             workload.name
         );
+        let app = report.and_then(|report| {
+            report.cluster.app(
+                workload.kind.resource(),
+                &workload.namespace,
+                &workload.name,
+            )
+        });
+        let broken = app.zip(report).is_some_and(|(app, report)| {
+            report.advice.iter().any(|advice| {
+                advice.level == cluster_advice::Level::Error && advice.subject.is(app)
+            })
+        });
+        let used = app
+            .and_then(cluster::App::used)
+            .map(|used| {
+                format!(
+                    " · {} · {}",
+                    cluster::cpu_text(used.cpu),
+                    cluster::memory_text(used.memory)
+                )
+            })
+            .unwrap_or_default();
         let color = if workload.desired == 0 {
             Color::Muted
+        } else if broken {
+            Color::Error
         } else if workload.is_ready() {
             Color::Success
         } else {
@@ -850,7 +948,7 @@ impl DashboardPanel {
             format!("workload-{id}"),
             Some(color),
             workload.name.clone(),
-            format!("{kind}{}/{} ready", workload.ready, workload.desired),
+            format!("{kind}{}/{} ready{used}", workload.ready, workload.desired),
         )
         .end_slot(self.render_workload_menu(context, workload, &id, cx))
         .into_any_element()
@@ -1086,24 +1184,67 @@ impl DashboardPanel {
         let Some(root) = self.state.read(cx).root(cx) else {
             return;
         };
-        let path = root.join(target.as_ref());
-        let Ok(open) = self.workspace.update(cx, |workspace, cx| {
-            workspace.open_abs_path(path, OpenOptions::default(), window, cx)
-        }) else {
-            return;
-        };
-        cx.spawn_in(window, async move |_, cx| {
-            let item = open.await?;
-            if let (Some(line), Some(editor)) = (line, item.downcast::<Editor>()) {
-                editor.update_in(cx, |editor, window, cx| {
-                    let point = text::Point::new(line.saturating_sub(1), 0);
-                    editor.go_to_singleton_buffer_point(point, window, cx);
-                })?;
-            }
-            anyhow::Ok(())
-        })
-        .detach_and_log_err(cx);
+        open_in_editor(
+            &self.workspace,
+            root.join(target.as_ref()),
+            line,
+            window,
+            cx,
+        );
     }
+}
+
+/// `command` in a new terminal, in the folder of the project and with its kubeconfig.
+fn terminal_task(command: String, root: Option<PathBuf>) -> SpawnInTerminal {
+    SpawnInTerminal {
+        id: TaskId(format!("atelier-dashboard: {command}")),
+        full_label: command.clone(),
+        label: command.clone(),
+        command: Some(command.clone()),
+        command_label: command,
+        env: root
+            .as_deref()
+            .and_then(probes::kubeconfig_env)
+            .into_iter()
+            .collect(),
+        cwd: root,
+        use_new_terminal: true,
+        allow_concurrent_runs: true,
+        reveal: RevealStrategy::Always,
+        reveal_target: RevealTarget::Dock,
+        hide: HideStrategy::Never,
+        shell: Shell::System,
+        show_summary: true,
+        show_command: true,
+        show_rerun: true,
+        ..Default::default()
+    }
+}
+
+/// Opens a file of the project, at a line when it is known.
+fn open_in_editor<T: 'static>(
+    workspace: &WeakEntity<Workspace>,
+    path: PathBuf,
+    line: Option<u32>,
+    window: &mut Window,
+    cx: &mut Context<T>,
+) {
+    let Ok(open) = workspace.update(cx, |workspace, cx| {
+        workspace.open_abs_path(path, OpenOptions::default(), window, cx)
+    }) else {
+        return;
+    };
+    cx.spawn_in(window, async move |_, cx| {
+        let item = open.await?;
+        if let (Some(line), Some(editor)) = (line, item.downcast::<Editor>()) {
+            editor.update_in(cx, |editor, window, cx| {
+                let point = text::Point::new(line.saturating_sub(1), 0);
+                editor.go_to_singleton_buffer_point(point, window, cx);
+            })?;
+        }
+        anyhow::Ok(())
+    })
+    .detach_and_log_err(cx);
 }
 
 fn row(
@@ -1305,5 +1446,10 @@ impl Panel for DashboardPanel {
 
     fn activation_priority(&self) -> u32 {
         4
+    }
+
+    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+        self.active = active;
+        self.read_cluster(cx);
     }
 }

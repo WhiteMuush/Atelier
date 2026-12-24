@@ -8,29 +8,30 @@ use std::{
 };
 
 use db::kvp::KeyValueStore;
-use editor::Editor;
 use gpui::{
     Bounds, ClickEvent, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
     PathPromptOptions, Pixels, Point, PromptLevel, ScrollHandle, Subscription, Task, WeakEntity,
     canvas, point, px,
 };
-use task::{HideStrategy, RevealStrategy, RevealTarget, Shell, SpawnInTerminal, TaskId};
 use ui::{Tooltip, prelude::*, utils::WithRemSize};
 use util::ResultExt as _;
-use workspace::{ModalView, OpenOptions, Workspace};
+use workspace::{ModalView, Workspace};
 
 use crate::{
     DevOpsState, Tool, agent,
     agent_map_view::AgentMap,
-    ansible, ansible_project, commands,
+    ansible, ansible_project,
+    cluster_view::READ_EVERY,
+    commands,
     map::{self, Input, Layer, Map, Node, Status, Target},
     map_links::{self, Links},
     map_scope::{self, Scope},
-    motion,
+    motion, open_in_editor,
     pan::{self, Pan},
     pipeline,
     probes::{self, Snapshot},
-    terraform,
+    state::ClusterReport,
+    terminal_task, terraform,
 };
 
 pub(crate) const METRICS: map::Metrics = map::Metrics {
@@ -130,7 +131,7 @@ impl Focusable for MapModal {
 }
 
 /// Everything the map is built from, read off the snapshot and the project's files.
-fn collect(root: &Path, snapshot: Option<&Snapshot>) -> Input {
+fn collect(root: &Path, snapshot: Option<&Snapshot>, cluster: Option<&ClusterReport>) -> Input {
     let read = |name: &str| std::fs::read_to_string(root.join(name)).ok();
     let mut input = Input {
         root_name: root
@@ -230,6 +231,10 @@ fn collect(root: &Path, snapshot: Option<&Snapshot>) -> Input {
     {
         input.workloads = workloads.clone();
         input.network = kubernetes.network.clone();
+        input.cluster_advice = cluster
+            .filter(|report| report.cluster.context == kubernetes.context.as_ref() as &str)
+            .map(|report| report.advice.clone())
+            .unwrap_or_default();
     }
     if let Some(Ok(helm)) = &snapshot.helm
         && let Ok(releases) = &helm.releases
@@ -325,7 +330,10 @@ impl MapModal {
         agents: Option<bool>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let observe = cx.observe(&state, |this, _, cx| this.rebuild(cx));
+        let observe = cx.observe(&state, |this, state, cx| {
+            state.update(cx, |state, cx| state.read_cluster(READ_EVERY, cx));
+            this.rebuild(cx);
+        });
         let outside = remembered("map-outside", &root, cx);
         let mut this = Self {
             workspace,
@@ -367,6 +375,8 @@ impl MapModal {
         if agents.unwrap_or_else(|| remembered("map-agents", &this.root, cx)) {
             this.show_agents(true, cx);
         }
+        this.state
+            .update(cx, |state, cx| state.read_cluster(READ_EVERY, cx));
         this.rebuild(cx);
         this
     }
@@ -417,6 +427,7 @@ impl MapModal {
             return;
         }
         let snapshot: Option<Arc<Snapshot>> = self.state.read(cx).snapshot.clone();
+        let cluster = self.state.read(cx).cluster.clone();
         if let Some(snapshot) = &snapshot {
             if let Some(Ok(docker)) = &snapshot.docker {
                 self.engine = docker.engine;
@@ -440,13 +451,13 @@ impl MapModal {
                         .as_deref()
                         .and_then(|snapshot| snapshot.docker.as_ref()?.as_ref().ok())
                         .is_some_and(|docker| docker.compose);
-                    let mut input = collect(&root, snapshot.as_deref());
+                    let mut input = collect(&root, snapshot.as_deref(), cluster.as_deref());
                     let count = Scope::read(&root, &linked).apply(&mut input, compose);
                     let undeployed = input.workloads.is_empty()
                         && input.releases.is_empty()
                         && input.containers.is_empty();
                     if outside {
-                        input = collect(&root, snapshot.as_deref());
+                        input = collect(&root, snapshot.as_deref(), cluster.as_deref());
                     }
                     (map::build(input), count, undeployed, linked)
                 })
@@ -550,25 +561,7 @@ impl MapModal {
     }
 
     fn terminal(&mut self, command: String, window: &mut Window, cx: &mut Context<Self>) {
-        let spawn = SpawnInTerminal {
-            id: TaskId(format!("atelier-map: {command}")),
-            full_label: command.clone(),
-            label: command.clone(),
-            command: Some(command.clone()),
-            command_label: command,
-            cwd: Some(self.root.clone()),
-            env: probes::kubeconfig_env(&self.root).into_iter().collect(),
-            use_new_terminal: true,
-            allow_concurrent_runs: true,
-            reveal: RevealStrategy::Always,
-            reveal_target: RevealTarget::Dock,
-            hide: HideStrategy::Never,
-            shell: Shell::System,
-            show_summary: true,
-            show_command: true,
-            show_rerun: true,
-            ..Default::default()
-        };
+        let spawn = terminal_task(command, Some(self.root.clone()));
         cx.emit(DismissEvent);
         if let Ok(task) = self.workspace.update(cx, |workspace, cx| {
             workspace.spawn_in_terminal(spawn, window, cx)
@@ -631,23 +624,7 @@ impl MapModal {
         cx: &mut Context<Self>,
     ) {
         cx.emit(DismissEvent);
-        let path = self.root.join(path);
-        let Ok(open) = self.workspace.update(cx, |workspace, cx| {
-            workspace.open_abs_path(path, OpenOptions::default(), window, cx)
-        }) else {
-            return;
-        };
-        cx.spawn_in(window, async move |_, cx| {
-            let item = open.await?;
-            if let (Some(line), Some(editor)) = (line, item.downcast::<Editor>()) {
-                editor.update_in(cx, |editor, window, cx| {
-                    let point = text::Point::new(line.saturating_sub(1), 0);
-                    editor.go_to_singleton_buffer_point(point, window, cx);
-                })?;
-            }
-            anyhow::Ok(())
-        })
-        .detach_and_log_err(cx);
+        open_in_editor(&self.workspace, self.root.join(path), line, window, cx);
     }
 
     fn ask_agent(&mut self, prompt: String, window: &mut Window, cx: &mut Context<Self>) {

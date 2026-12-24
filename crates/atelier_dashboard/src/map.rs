@@ -10,6 +10,7 @@ use std::{
 use crate::{
     Tool,
     ansible::Inventory,
+    cluster_advice::{Advice, Level, Subject},
     kube_network::Network,
     pipeline::{Check, Job, Pipeline, Provider, Role},
     probes::Workload,
@@ -229,6 +230,8 @@ pub struct Input {
     pub ansible: Option<(Inventory, Vec<(String, Vec<String>)>)>,
     pub workloads: Vec<Workload>,
     pub network: Option<Network>,
+    /// What Atelier read in the pods. Only what is wrong is drawn on the map.
+    pub cluster_advice: Vec<Advice>,
     /// `(name, volumes, networks)` of the containers.
     pub container_links: Vec<(String, Vec<String>, Vec<String>)>,
     pub releases: Vec<Release>,
@@ -1496,7 +1499,17 @@ fn push_workloads(
             namespaces.len() - 1
         });
         let namespace = &namespaces[position];
-        let index = map.push_in(namespace.apps, workload_node(workload));
+        let mut node = workload_node(workload);
+        for advice in &input.cluster_advice {
+            let about = matches!(&advice.subject, Subject::App { kind, namespace, name }
+                if kind.resource() == workload.kind.resource()
+                    && *namespace == workload.namespace.as_ref() as &str
+                    && *name == workload.name.as_ref() as &str);
+            if about && advice.level != Level::Tip {
+                node.flag(advice.title.clone(), advice.level == Level::Error);
+            }
+        }
+        let index = map.push_in(namespace.apps, node);
         for (service, card) in &namespace.services {
             if network.services[*service].leads_to(workload) {
                 map.link(*card, index);
@@ -1794,6 +1807,7 @@ mod tests {
                 release: None,
             }],
             network: None,
+            cluster_advice: Vec::new(),
             container_links: Vec::new(),
             releases: vec![release("shop", "shop-0.1.0", "failed")],
             charts: Vec::new(),
@@ -1864,6 +1878,33 @@ mod tests {
             .filter(|node| matches!(node.target, Target::Release { .. }))
             .collect();
         assert_eq!(releases[0].status, Status::Error);
+    }
+
+    #[test]
+    fn a_workload_carries_what_its_pods_say() {
+        let mut input = input();
+        input.workloads[0].ready = 2;
+        let advice = |level, name: &str, title: &str| Advice {
+            level,
+            topic: crate::cluster_advice::Topic::Stability,
+            subject: Subject::App {
+                kind: crate::cluster::AppKind::Deployment,
+                namespace: "default".into(),
+                name: name.into(),
+            },
+            title: title.into(),
+            why: String::new(),
+            fix: String::new(),
+        };
+        input.cluster_advice = vec![
+            advice(Level::Error, "api", "Killed for lack of memory"),
+            advice(Level::Warning, "other", "No memory limit"),
+            advice(Level::Tip, "api", "Only one replica"),
+        ];
+        let map = build(input);
+        let (_, api) = find(&map, "api");
+        assert_eq!(api.status, Status::Error);
+        assert_eq!(api.reasons, ["Killed for lack of memory"]);
     }
 
     #[test]

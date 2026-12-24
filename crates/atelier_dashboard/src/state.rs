@@ -1,7 +1,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui::{App, AppContext as _, Context, Entity, SharedString, Subscription, Task};
@@ -12,6 +12,8 @@ use ui::{Color, Icon, IconName};
 use util::ResultExt as _;
 
 use crate::{
+    cluster::{self, Cluster},
+    cluster_advice::{self, Advice},
     pipeline::Provider,
     probes::{self, Kubernetes, RunState, Snapshot},
     security::{self, Finding, Severity},
@@ -265,6 +267,12 @@ fn project_root(folders: &[PathBuf], repository: Option<&Path>) -> Option<PathBu
     folders.first().cloned()
 }
 
+/// The resources of a cluster, and what could be better.
+pub struct ClusterReport {
+    pub cluster: Cluster,
+    pub advice: Vec<Advice>,
+}
+
 /// Shared by the navigation bar and the DevOps panel of one workspace.
 pub struct DevOpsState {
     project: Entity<Project>,
@@ -275,6 +283,13 @@ pub struct DevOpsState {
     pub active_tool: Tool,
     /// `None` shows every namespace.
     pub kubernetes_namespace: Option<SharedString>,
+    /// The last one read. Kept with `cluster_error` when a later read fails.
+    pub cluster: Option<Arc<ClusterReport>>,
+    pub cluster_error: Option<SharedString>,
+    pub reading_cluster: bool,
+    /// The context `cluster` and `cluster_error` are about, and when it was last asked.
+    cluster_asked: Option<(SharedString, Instant)>,
+    cluster_task: Task<()>,
     trivy_installed: bool,
     pub security: Option<Result<Vec<Finding>, SharedString>>,
     pub scanning: bool,
@@ -309,6 +324,11 @@ impl DevOpsState {
             refreshing: false,
             active_tool: Tool::default(),
             kubernetes_namespace: None,
+            cluster: None,
+            cluster_error: None,
+            reading_cluster: false,
+            cluster_asked: None,
+            cluster_task: Task::ready(()),
             trivy_installed: which::which("trivy").is_ok(),
             security: None,
             scanning: false,
@@ -375,6 +395,60 @@ impl DevOpsState {
         });
     }
 
+    fn forget_cluster(&mut self) {
+        self.cluster = None;
+        self.cluster_error = None;
+        self.reading_cluster = false;
+        self.cluster_asked = None;
+        self.cluster_task = Task::ready(());
+    }
+
+    /// Reads the resources of the current cluster, unless they were asked for less than `age` ago.
+    /// Listing every pod is heavier than the rest of the snapshot: only what shows them asks.
+    pub fn read_cluster(&mut self, age: Duration, cx: &mut Context<Self>) {
+        let Some(root) = self.shown_root.clone() else {
+            return;
+        };
+        let Some(Ok(kubernetes)) = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.kubernetes.as_ref())
+        else {
+            return;
+        };
+        let (context, namespace) = (kubernetes.context.clone(), kubernetes.namespace.clone());
+        match &self.cluster_asked {
+            Some((asked, _)) if *asked != context => self.forget_cluster(),
+            Some((_, at)) if self.reading_cluster || at.elapsed() < age => return,
+            _ => {}
+        }
+        self.cluster_asked = Some((context.clone(), Instant::now()));
+        self.reading_cluster = true;
+        cx.notify();
+        let executor = cx.background_executor().clone();
+        self.cluster_task = cx.spawn(async move |this, cx| {
+            let report = cx
+                .background_spawn(async move {
+                    let cluster = cluster::read(&executor, &root, &context, &namespace).await?;
+                    let advice = cluster_advice::advise(&cluster, chrono::Utc::now());
+                    anyhow::Ok(ClusterReport { cluster, advice })
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.reading_cluster = false;
+                match report {
+                    Ok(report) => {
+                        this.cluster = Some(Arc::new(report));
+                        this.cluster_error = None;
+                    }
+                    Err(error) => this.cluster_error = Some(format!("{error:#}").into()),
+                }
+                cx.notify();
+            })
+            .log_err();
+        });
+    }
+
     pub fn ci_provider(&self) -> Option<Provider> {
         self.snapshot.as_ref()?.ci_provider
     }
@@ -395,6 +469,7 @@ impl DevOpsState {
             self.shown_root = root.clone();
             self.snapshot = None;
             self.kubernetes_namespace = None;
+            self.forget_cluster();
             self.security = None;
             self.scanning = false;
             self.scan_task = Task::ready(());

@@ -1,10 +1,15 @@
 //! Kubernetes actions and manifests: pure argument builders and YAML parsing, tested.
 
+use std::path::{Path, PathBuf};
+
 use anyhow::{Context as _, Result, bail};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
-use crate::probes::{Workload, WorkloadKind};
+use crate::{
+    map_scope::{MANIFEST_DEPTH, each_yaml},
+    probes::{Workload, WorkloadKind},
+};
 
 fn scope(context: &str, namespace: &str) -> Vec<String> {
     vec![
@@ -192,6 +197,49 @@ pub enum LiveState<'a> {
     Missing,
     /// The panel only reads Deployments and StatefulSets.
     NotTracked,
+}
+
+/// The file and the line where the project declares a resource. A Helm template is not found: its
+/// names are only known once rendered.
+pub fn find_declaration(
+    root: &Path,
+    kind: &str,
+    namespace: &str,
+    name: &str,
+) -> Option<(PathBuf, u32)> {
+    let mut found = None;
+    each_yaml(root, MANIFEST_DEPTH, &mut |path, text| {
+        if found.is_none() && text.contains(name) {
+            found = declaration_line(text, kind, namespace, name)
+                .map(|line| (path.to_path_buf(), line));
+        }
+    });
+    found
+}
+
+fn declaration_line(text: &str, kind: &str, namespace: &str, name: &str) -> Option<u32> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut start = 0;
+    for document in lines.split(|line| line.starts_with("---")) {
+        let first = start;
+        start += document.len() + 1;
+        let Ok(value) = serde_yaml::from_str::<serde_yaml::Value>(&document.join("\n")) else {
+            continue;
+        };
+        let field = |name: &str| value.get("metadata")?.get(name)?.as_str();
+        let same = value.get("kind").and_then(|value| value.as_str()) == Some(kind)
+            && field("name") == Some(name)
+            && field("namespace").is_none_or(|declared| declared == namespace);
+        if same {
+            let named = document.iter().position(|line| {
+                line.trim()
+                    .strip_prefix("name:")
+                    .is_some_and(|value| value.trim().trim_matches(['"', '\'']) == name)
+            });
+            return Some((first + named.unwrap_or_default() + 1) as u32);
+        }
+    }
+    None
 }
 
 /// Finds the manifest's resource in the cluster snapshot. Without a namespace in the manifest,
@@ -413,5 +461,34 @@ items:
         assert_eq!(age("2026-12-18T05:00:00Z", now).as_deref(), Some("5h"));
         assert_eq!(age("2026-12-18T09:48:00Z", now).as_deref(), Some("12m"));
         assert_eq!(age("not a date", now), None);
+    }
+
+    #[test]
+    fn finds_the_line_that_declares_a_resource() {
+        let text = "\
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+---
+# The application itself.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: shop
+  name: \"api\"
+---
+kind: {{ .Values.kind }}
+";
+        assert_eq!(
+            declaration_line(text, "Deployment", "shop", "api"),
+            Some(11)
+        );
+        assert_eq!(
+            declaration_line(text, "Service", "anywhere", "api"),
+            Some(4)
+        );
+        assert_eq!(declaration_line(text, "Deployment", "other", "api"), None);
+        assert_eq!(declaration_line(text, "Deployment", "shop", "ap"), None);
     }
 }
