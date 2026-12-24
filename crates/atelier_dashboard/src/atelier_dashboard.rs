@@ -19,6 +19,7 @@ mod launcher;
 mod live;
 mod log_view;
 mod map;
+mod map_links;
 mod map_scope;
 mod map_view;
 mod motion;

@@ -1326,6 +1326,8 @@ dependencies = [
  "smol",
  "task",
  "text",
+ "theme",
+ "theme_settings",
  "ui",
  "util",
  "which",

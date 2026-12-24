@@ -10,9 +10,9 @@ use std::{
 use db::kvp::KeyValueStore;
 use editor::Editor;
 use gpui::{
-    Bounds, ClickEvent, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
-    PathBuilder, PathPromptOptions, Pixels, Point, PromptLevel, ScrollHandle, Subscription, Task,
-    WeakEntity, canvas, point, px, quad, size,
+    Bounds, ClickEvent, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
+    PathPromptOptions, Pixels, Point, PromptLevel, ScrollHandle, Subscription, Task, WeakEntity,
+    canvas, point, px,
 };
 use task::{HideStrategy, RevealStrategy, RevealTarget, Shell, SpawnInTerminal, TaskId};
 use ui::{Tooltip, prelude::*, utils::WithRemSize};
@@ -24,16 +24,16 @@ use crate::{
     agent_map_view::AgentMap,
     ansible, ansible_project, commands,
     map::{self, Input, Layer, Map, Node, Status, Target},
+    map_links::{self, Links},
     map_scope::{self, Scope},
     motion,
     pan::{self, Pan},
     pipeline,
-    pipeline_view::bezier,
     probes::{self, Snapshot},
     terraform,
 };
 
-const METRICS: map::Metrics = map::Metrics {
+pub(crate) const METRICS: map::Metrics = map::Metrics {
     card_w: 220.,
     card_h: 74.,
     gap: 14.,
@@ -50,6 +50,20 @@ const FAR: f32 = 0.6;
 const FAR_TEXT: f32 = 0.55;
 /// Seconds one card takes to spring into place.
 const ENTER: f32 = 0.64;
+
+/// How a card or a zone is drawn in one frame.
+struct Look {
+    rect: map::Rect,
+    depth: usize,
+    /// From 0 to 1 while it springs into place.
+    entered: f32,
+    opacity: f32,
+    /// Another card has the focus.
+    dimmed: bool,
+    /// Too small to show more than the name.
+    far: bool,
+    elapsed: f32,
+}
 
 pub struct MapModal {
     workspace: WeakEntity<Workspace>,
@@ -563,7 +577,6 @@ impl MapModal {
         }
     }
 
-    /// Runs `command` in a terminal, after a warning when it touches production hosts.
     /// A playbook the project prepares, or that misses something, would fail on its own.
     fn runs_directly(&self, playbook: &str) -> bool {
         let project = &self.ansible_project;
@@ -582,6 +595,7 @@ impl MapModal {
         line
     }
 
+    /// Runs `command` in a terminal, after a warning when it touches production hosts.
     fn guarded_terminal(
         &mut self,
         production: Option<String>,
@@ -836,458 +850,21 @@ impl MapModal {
 
     fn render_map(&self, map: &Map, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let (rects, width, height) = map.layout(self.metrics());
-        let far = self.zoom < FAR;
         let elapsed = self.opened.elapsed().as_secs_f32();
         window.request_animation_frame();
-        let colors = cx.theme().colors();
-        let status_colors = cx.theme().status();
         let focus = self.hovered.or(match self.selected.as_slice() {
             [one] => Some(*one),
             _ => None,
         });
-        let tool_focus = self.tool.and_then(|tool| map.focus(tool));
-        let faded = |index: usize| {
-            let outside = tool_focus.as_ref().is_some_and(|focus| !focus[index]);
-            if outside { 0.35 } else { 1. }
+        let links = Links {
+            map,
+            rects: &rects,
+            width,
+            zoom: self.zoom,
+            elapsed,
         };
-        let connected = |index: usize| {
-            focus.is_some_and(|focus| {
-                focus == index
-                    || map.edges.iter().any(|&(from, to)| {
-                        (from == focus && to == index) || (to == focus && from == index)
-                    })
-            })
-        };
-        let depth_of = |mut index: usize| {
-            let mut depth = 0;
-            while let Some(parent) = map.nodes[index].parent
-                && depth < map.nodes.len()
-            {
-                index = parent;
-                depth += 1;
-            }
-            depth
-        };
-        let corner = |rect: map::Rect, fx: f32, fy: f32| {
-            point(px(rect.x + rect.w * fx), px(rect.y + rect.h * fy))
-        };
-
-        // Between zones: one arrow per pair, leaving under the source and landing on top of
-        // the target, or arching over the row when both sit side by side.
-        let mut pairs: Vec<(usize, usize)> = Vec::new();
-        for &(from, to) in &map.edges {
-            let pair = (map.root_of(from), map.root_of(to));
-            if pair.0 != pair.1 && !pairs.contains(&pair) {
-                pairs.push(pair);
-            }
-        }
-        let spread = |index: usize, of: &[usize], key: &dyn Fn(usize) -> f32| {
-            let mut sorted = of.to_vec();
-            sorted.sort_by(|a, b| key(*a).total_cmp(&key(*b)));
-            let position = sorted.iter().position(|&i| i == index).unwrap_or(0);
-            (position as f32 + 1.) / (sorted.len() as f32 + 1.)
-        };
-        type Curve = (Point<Pixels>, Point<Pixels>, Point<Pixels>, Point<Pixels>);
-        // From left to right, `down` from the top of each side.
-        let across = |from: map::Rect, to: map::Rect, down: f32| -> Curve {
-            let start = point(px(from.x + from.w), px(from.y + down.min(from.h)));
-            let end = point(px(to.x), px(to.y + down.min(to.h)));
-            let bend = px((to.x - from.x - from.w).max(0.) * 0.5);
-            (
-                start,
-                start + point(bend, px(0.)),
-                end - point(bend, px(0.)),
-                end,
-            )
-        };
-        let header_middle = METRICS.header * self.zoom * 0.5;
-        let next_to = METRICS.zone_gap * self.zoom * 1.7;
-        let curve_between = |from: map::Rect, to: map::Rect, out_at: f32, in_at: f32| -> Curve {
-            if to.y >= from.y + from.h {
-                let (start, end) = (corner(from, out_at, 1.), corner(to, in_at, 0.));
-                let bend = px(((to.y - from.y - from.h) * 0.5).max(24.));
-                (
-                    start,
-                    start + point(px(0.), bend),
-                    end - point(px(0.), bend),
-                    end,
-                )
-            } else if from.y >= to.y + to.h {
-                let (start, end) = (corner(from, out_at, 0.), corner(to, in_at, 1.));
-                let bend = px(((from.y - to.y - to.h) * 0.5).max(24.));
-                (
-                    start,
-                    start - point(px(0.), bend),
-                    end + point(px(0.), bend),
-                    end,
-                )
-            } else if to.x >= from.x + from.w && to.x - from.x - from.w <= next_to {
-                across(from, to, header_middle)
-            } else {
-                let (start, end) = (corner(from, out_at, 0.), corner(to, in_at, 0.));
-                // The farther, the higher: arcs over the same row stay apart.
-                let distance = ((to.x - from.x).abs() / width.max(1.)).min(1.);
-                let arc = METRICS.arc_room * self.zoom * (0.45 + 0.75 * distance);
-                let arc = px(arc + (from.y - to.y).max(0.));
-                (
-                    start,
-                    start - point(px(0.), arc),
-                    end - point(px(0.), arc),
-                    end,
-                )
-            }
-        };
-        let flows: Vec<(Curve, f32)> = pairs
-            .iter()
-            .enumerate()
-            .map(|(edge_index, &(from, to))| {
-                let outgoing: Vec<usize> =
-                    pairs.iter().filter(|p| p.0 == from).map(|p| p.1).collect();
-                let incoming: Vec<usize> =
-                    pairs.iter().filter(|p| p.1 == to).map(|p| p.0).collect();
-                let x_of = |i: usize| rects[i].x;
-                let curve = curve_between(
-                    rects[from],
-                    rects[to],
-                    spread(to, &outgoing, &x_of),
-                    spread(from, &incoming, &x_of),
-                );
-                let period = 2.8;
-                let offset = (edge_index % 4) as f32 * (period / 4.);
-                (
-                    curve,
-                    motion::ease_in_out_sine(((elapsed + offset) % period) / period),
-                )
-            })
-            .collect();
-        // From the header of a step to the header of the next one, in turn.
-        let steps: Vec<(usize, usize)> = map
-            .edges
-            .iter()
-            .copied()
-            .filter(|&(from, to)| map.nodes[from].step && map.nodes[to].step)
-            .collect();
-        let turn = (elapsed * 1.2) % (steps.len() as f32 + 1.);
-        let chain: Vec<(Curve, f32)> = steps
-            .iter()
-            .enumerate()
-            .map(|(index, &(from, to))| {
-                (
-                    across(rects[from], rects[to], header_middle),
-                    motion::ease_in_out_sine((turn - index as f32).clamp(0., 1.)),
-                )
-            })
-            .collect();
-        // Between the cards of two steps in a row: who talks to whom.
-        let in_step = |index: usize| {
-            let parent = map.nodes[index].parent;
-            !map.nodes[index].zone && parent.is_some_and(|parent| map.nodes[parent].step)
-        };
-        let reach = (METRICS.zone_gap * 1.6 + METRICS.gap * 2.) * self.zoom + 1.;
-        let links: Vec<(Curve, f32)> = map
-            .edges
-            .iter()
-            .filter(|&&(from, to)| in_step(from) && in_step(to))
-            .map(|&(from, to)| (rects[from], rects[to]))
-            .filter(|(from, to)| {
-                let distance = to.x - from.x - from.w;
-                (0. ..=reach).contains(&distance)
-            })
-            .enumerate()
-            .map(|(index, (from, to))| {
-                let phase = (elapsed * 0.4 + index as f32 * 0.17) % 1.;
-                (
-                    across(from, to, from.h * 0.5),
-                    motion::ease_in_out_sine(phase),
-                )
-            })
-            .collect();
-        // The links of the card under the mouse, drawn over the cards.
-        let focused: Vec<(Curve, f32)> = focus
-            .map(|focus| {
-                map.edges
-                    .iter()
-                    .filter(|(from, to)| *from == focus || *to == focus)
-                    .map(|&(from, to)| {
-                        let period = 1.6;
-                        let (source, target) = (rects[from], rects[to]);
-                        let same_chain =
-                            map.root_of(from) == map.root_of(to) && target.x >= source.x + source.w;
-                        (
-                            if same_chain {
-                                across(source, target, source.h * 0.5)
-                            } else {
-                                curve_between(source, target, 0.5, 0.5)
-                            },
-                            motion::ease_in_out_sine((elapsed % period) / period),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let reveal = ((elapsed - 0.45) / 0.6).clamp(0., 1.);
-        let paint = move |curves: &[(Curve, f32)],
-                          color: Hsla,
-                          thickness: f32,
-                          origin: Point<Pixels>,
-                          window: &mut Window| {
-            for ((start, control_a, control_b, end), progress) in curves {
-                let (start, control_a, control_b, end) = (
-                    *start + origin,
-                    *control_a + origin,
-                    *control_b + origin,
-                    *end + origin,
-                );
-                let mut builder = PathBuilder::stroke(px(thickness));
-                builder.move_to(start);
-                let steps = 28;
-                let drawn = (steps as f32 * motion::ease_out_cubic(reveal)).ceil() as usize;
-                for step in 1..=drawn {
-                    builder.line_to(bezier(
-                        start,
-                        control_a,
-                        control_b,
-                        end,
-                        step as f32 / steps as f32,
-                    ));
-                }
-                if drawn > 0
-                    && let Ok(path) = builder.build()
-                {
-                    window.paint_path(path, color.opacity(0.35 + 0.65 * reveal));
-                }
-                if reveal >= 1. {
-                    for (at, radius) in [
-                        (bezier(start, control_a, control_b, end, *progress), 2.),
-                        (end, 2.5),
-                    ] {
-                        let radius = px(radius);
-                        let dot =
-                            Bounds::new(at - point(radius, radius), size(radius * 2., radius * 2.));
-                        window.paint_quad(quad(
-                            dot,
-                            radius,
-                            color,
-                            px(0.),
-                            color,
-                            Default::default(),
-                        ));
-                    }
-                }
-            }
-        };
-        let flow_color = if focus.is_some() {
-            colors.border.opacity(0.35)
-        } else {
-            colors.text_muted.opacity(0.55)
-        };
-        let highlight = status_colors.info;
-        let paint_flows = paint;
-        let flows_layer = canvas(
-            move |_, _, _| (),
-            move |bounds: Bounds<Pixels>, _, window, _| {
-                paint_flows(&flows, flow_color, 1.2, bounds.origin, window)
-            },
-        )
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full();
-        let focus_layer = canvas(
-            move |_, _, _| (),
-            move |bounds: Bounds<Pixels>, _, window, _| {
-                paint(&chain, flow_color, 1.2, bounds.origin, window);
-                paint(&links, flow_color, 1., bounds.origin, window);
-                paint(&focused, highlight, 1.6, bounds.origin, window)
-            },
-        )
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full();
-
-        let pulse = 0.55 + 0.45 * (elapsed * 3.).sin().abs();
-        let breathe = 0.6 + 0.4 * (0.5 + 0.5 * (elapsed * 1.6).sin());
-        // Outer zones first so the inner ones and the cards paint over them.
-        let mut order: Vec<usize> = (0..map.nodes.len()).collect();
-        order.sort_by_key(|&index| (!map.nodes[index].zone, depth_of(index)));
-        let items =
-            order.into_iter().map(|index| {
-                let node = &map.nodes[index];
-                let rect = rects[index];
-                let depth = depth_of(index);
-                let delay = (depth as f32 * 0.09 + index as f32 * 0.012).min(0.7);
-                let local = ((elapsed - delay) / ENTER).clamp(0., 1.);
-                let appear = motion::ease_out_cubic(local / 0.4);
-                let selected = self.selected.contains(&index);
-                let hovered = self.hovered == Some(index);
-                let dimmed = focus.is_some() && !connected(index);
-                if node.zone {
-                    let network = node.target != Target::None;
-                    let header = h_flex()
-                        .id(("map-zone", index))
-                        .h(px(METRICS.header * self.zoom))
-                        .px_2()
-                        .gap_1p5()
-                        .rounded_t_md()
-                        .cursor_pointer()
-                        .when(hovered, |header| header.bg(colors.element_hover))
-                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                            this.hovered = if *hovered {
-                                Some(index)
-                            } else {
-                                this.hovered.filter(|&h| h != index)
-                            };
-                            cx.notify();
-                        }))
-                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                            this.select(index, event, cx)
-                        }))
-                        .child(
-                            Icon::new(zone_icon(node))
-                                .size(IconSize::Small)
-                                .color(if network { Color::Accent } else { Color::Muted }),
-                        )
-                        .child(Label::new(node.title.clone()).size(LabelSize::Small))
-                        .when(!node.detail.is_empty(), |header| {
-                            header.child(
-                                Label::new(node.detail.clone())
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Muted)
-                                    .truncate(),
-                            )
-                        });
-                    return div()
-                        .absolute()
-                        .left(px(rect.x))
-                        .top(px(rect.y))
-                        .w(px(rect.w))
-                        .h(px(rect.h))
-                        .rounded_lg()
-                        .border_1()
-                        .when(network, |zone| zone.border_dashed())
-                        .border_color(if selected {
-                            status_colors.info
-                        } else if network {
-                            status_colors.info.opacity(0.55)
-                        } else {
-                            colors.border
-                        })
-                        .bg(if depth % 2 == 0 {
-                            colors.panel_background
-                        } else {
-                            colors.surface_background
-                        })
-                        .opacity(appear * faded(index) * if dimmed { 0.55 } else { 1. })
-                        .child(header)
-                        .into_any_element();
-                }
-                let position = motion::spring(local);
-                let border = match node.status {
-                    _ if selected => status_colors.info,
-                    Status::Ok => colors.border,
-                    Status::Warning => status_colors.warning,
-                    Status::Error => status_colors.error.opacity(pulse),
-                    Status::Ghost => status_colors.info.opacity(breathe),
-                    Status::Remove => colors.border_variant,
-                };
-                let first_reason = node.reasons.first().cloned();
-                div()
-                    .id(("map-card", index))
-                    .absolute()
-                    .left(px(rect.x))
-                    .top(px(rect.y + 14. * (1. - position)))
-                    .w(px(rect.w))
-                    .h(px(rect.h))
-                    .when(far, |card| card.px_1().flex().items_center())
-                    .when(!far, |card| card.p_2())
-                    .overflow_hidden()
-                    .rounded_lg()
-                    .border_1()
-                    .when(
-                        matches!(node.status, Status::Ghost | Status::Remove),
-                        |card| card.border_dashed(),
-                    )
-                    .border_color(border)
-                    .bg(if selected {
-                        colors.element_selected
-                    } else if hovered {
-                        colors.element_hover
-                    } else if node.status == Status::Ghost {
-                        colors.panel_background
-                    } else {
-                        colors.elevated_surface_background
-                    })
-                    .opacity(
-                        appear
-                            * faded(index)
-                            * if dimmed {
-                                0.3
-                            } else if node.status == Status::Remove {
-                                0.75
-                            } else {
-                                1.
-                            },
-                    )
-                    .cursor_pointer()
-                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                        this.hovered = if *hovered {
-                            Some(index)
-                        } else {
-                            this.hovered.filter(|&h| h != index)
-                        };
-                        cx.notify();
-                    }))
-                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                        this.select(index, event, cx)
-                    }))
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .child(
-                                        Icon::new(node_icon(node))
-                                            .size(IconSize::Small)
-                                            .color(status_color(node.status)),
-                                    )
-                                    .child(
-                                        Label::new(node.title.clone())
-                                            .size(LabelSize::Small)
-                                            .when(node.status == Status::Remove, |label| {
-                                                label.strikethrough()
-                                            })
-                                            .color(if node.status == Status::Ghost {
-                                                Color::Accent
-                                            } else {
-                                                Color::Default
-                                            })
-                                            .truncate(),
-                                    ),
-                            )
-                            // From far, only the names are readable.
-                            .when(!far, |card| {
-                                card.child(
-                                    Label::new(node.detail.clone())
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Muted)
-                                        .truncate(),
-                                )
-                            })
-                            .when_some(first_reason.filter(|_| !far), |card, reason| {
-                                card.child(
-                                    Label::new(reason)
-                                        .size(LabelSize::XSmall)
-                                        .color(status_color(node.status))
-                                        .truncate(),
-                                )
-                            }),
-                    )
-                    .into_any_element()
-            });
-        let items: Vec<AnyElement> = items.collect();
+        let (zone_links, card_links) = Self::render_links(&links, focus, cx);
+        let items = self.render_nodes(map, &rects, focus, elapsed, cx);
 
         div()
             .id("map-diagram")
@@ -1346,7 +923,7 @@ impl MapModal {
                             .flex_none()
                             .w(px(width))
                             .h(px(height))
-                            .child(flows_layer)
+                            .child(zone_links)
                             .child(
                                 // Text, icons and paddings are in rems: scaling them follows
                                 // the cards.
@@ -1357,8 +934,285 @@ impl MapModal {
                                     .size_full()
                                     .children(items),
                             )
-                            .child(focus_layer),
+                            .child(card_links),
                     ),
+            )
+            .into_any_element()
+    }
+
+    /// The links between zones, which go under the cards, and those between cards, over them.
+    fn render_links(
+        links: &Links,
+        focus: Option<usize>,
+        cx: &Context<Self>,
+    ) -> (impl IntoElement + use<>, impl IntoElement + use<>) {
+        let colors = cx.theme().colors();
+        let highlight = cx.theme().status().info;
+        let color = if focus.is_some() {
+            colors.border.opacity(0.35)
+        } else {
+            colors.text_muted.opacity(0.55)
+        };
+        let reveal = ((links.elapsed - 0.45) / 0.6).clamp(0., 1.);
+        let between_zones = links.between_zones();
+        let between_steps = links.between_steps();
+        let between_cards = links.between_cards();
+        let focused = focus.map(|card| links.of_card(card)).unwrap_or_default();
+        let under = canvas(
+            move |_, _, _| (),
+            move |bounds: Bounds<Pixels>, _, window, _| {
+                map_links::paint(&between_zones, reveal, color, 1.2, bounds.origin, window)
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        let over = canvas(
+            move |_, _, _| (),
+            move |bounds: Bounds<Pixels>, _, window, _| {
+                map_links::paint(&between_steps, reveal, color, 1.2, bounds.origin, window);
+                map_links::paint(&between_cards, reveal, color, 1., bounds.origin, window);
+                map_links::paint(&focused, reveal, highlight, 1.6, bounds.origin, window)
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        (under, over)
+    }
+
+    fn render_nodes(
+        &self,
+        map: &Map,
+        rects: &[map::Rect],
+        focus: Option<usize>,
+        elapsed: f32,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        let tool_focus = self.tool.and_then(|tool| map.focus(tool));
+        let faded = |index: usize| {
+            let outside = tool_focus.as_ref().is_some_and(|focus| !focus[index]);
+            if outside { 0.35 } else { 1. }
+        };
+        let connected = |index: usize| {
+            focus.is_some_and(|focus| {
+                focus == index
+                    || map.edges.iter().any(|&(from, to)| {
+                        (from == focus && to == index) || (to == focus && from == index)
+                    })
+            })
+        };
+        let depth_of = |mut index: usize| {
+            let mut depth = 0;
+            while let Some(parent) = map.nodes[index].parent
+                && depth < map.nodes.len()
+            {
+                index = parent;
+                depth += 1;
+            }
+            depth
+        };
+        // Outer zones first so the inner ones and the cards paint over them.
+        let mut order: Vec<usize> = (0..map.nodes.len()).collect();
+        order.sort_by_key(|&index| (!map.nodes[index].zone, depth_of(index)));
+        order
+            .into_iter()
+            .map(|index| {
+                let node = &map.nodes[index];
+                let depth = depth_of(index);
+                let delay = (depth as f32 * 0.09 + index as f32 * 0.012).min(0.7);
+                let entered = ((elapsed - delay) / ENTER).clamp(0., 1.);
+                let look = Look {
+                    rect: rects[index],
+                    depth,
+                    entered,
+                    opacity: motion::ease_out_cubic(entered / 0.4) * faded(index),
+                    dimmed: focus.is_some() && !connected(index),
+                    far: self.zoom < FAR,
+                    elapsed,
+                };
+                if node.zone {
+                    self.render_zone(index, node, look, cx)
+                } else {
+                    self.render_card(index, node, look, cx)
+                }
+            })
+            .collect()
+    }
+
+    fn hover(&mut self, index: usize, hovered: bool, cx: &mut Context<Self>) {
+        if hovered {
+            self.hovered = Some(index);
+        } else if self.hovered == Some(index) {
+            self.hovered = None;
+        }
+        cx.notify();
+    }
+
+    fn render_zone(&self, index: usize, node: &Node, look: Look, cx: &Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors();
+        let status_colors = cx.theme().status();
+        let selected = self.selected.contains(&index);
+        let hovered = self.hovered == Some(index);
+        let network = node.target != Target::None;
+        let header = h_flex()
+            .id(("map-zone", index))
+            .h(px(METRICS.header * self.zoom))
+            .px_2()
+            .gap_1p5()
+            .rounded_t_md()
+            .cursor_pointer()
+            .when(hovered, |header| header.bg(colors.element_hover))
+            .on_hover(
+                cx.listener(move |this, hovered: &bool, _, cx| this.hover(index, *hovered, cx)),
+            )
+            .on_click(
+                cx.listener(move |this, event: &ClickEvent, _, cx| this.select(index, event, cx)),
+            )
+            .child(
+                Icon::new(zone_icon(node))
+                    .size(IconSize::Small)
+                    .color(if network { Color::Accent } else { Color::Muted }),
+            )
+            .child(Label::new(node.title.clone()).size(LabelSize::Small))
+            .when(!node.detail.is_empty(), |header| {
+                header.child(
+                    Label::new(node.detail.clone())
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted)
+                        .truncate(),
+                )
+            });
+        div()
+            .absolute()
+            .left(px(look.rect.x))
+            .top(px(look.rect.y))
+            .w(px(look.rect.w))
+            .h(px(look.rect.h))
+            .rounded_lg()
+            .border_1()
+            .when(network, |zone| zone.border_dashed())
+            .border_color(if selected {
+                status_colors.info
+            } else if network {
+                status_colors.info.opacity(0.55)
+            } else {
+                colors.border
+            })
+            .bg(if look.depth.is_multiple_of(2) {
+                colors.panel_background
+            } else {
+                colors.surface_background
+            })
+            .opacity(look.opacity * if look.dimmed { 0.55 } else { 1. })
+            .child(header)
+            .into_any_element()
+    }
+
+    fn render_card(&self, index: usize, node: &Node, look: Look, cx: &Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors();
+        let status_colors = cx.theme().status();
+        let selected = self.selected.contains(&index);
+        let hovered = self.hovered == Some(index);
+        let pulse = 0.55 + 0.45 * (look.elapsed * 3.).sin().abs();
+        let breathe = 0.6 + 0.4 * (0.5 + 0.5 * (look.elapsed * 1.6).sin());
+        let position = motion::spring(look.entered);
+        let border = match node.status {
+            _ if selected => status_colors.info,
+            Status::Ok => colors.border,
+            Status::Warning => status_colors.warning,
+            Status::Error => status_colors.error.opacity(pulse),
+            Status::Ghost => status_colors.info.opacity(breathe),
+            Status::Remove => colors.border_variant,
+        };
+        let first_reason = node.reasons.first().cloned();
+        div()
+            .id(("map-card", index))
+            .absolute()
+            .left(px(look.rect.x))
+            .top(px(look.rect.y + 14. * (1. - position)))
+            .w(px(look.rect.w))
+            .h(px(look.rect.h))
+            .when(look.far, |card| card.px_1().flex().items_center())
+            .when(!look.far, |card| card.p_2())
+            .overflow_hidden()
+            .rounded_lg()
+            .border_1()
+            .when(
+                matches!(node.status, Status::Ghost | Status::Remove),
+                |card| card.border_dashed(),
+            )
+            .border_color(border)
+            .bg(if selected {
+                colors.element_selected
+            } else if hovered {
+                colors.element_hover
+            } else if node.status == Status::Ghost {
+                colors.panel_background
+            } else {
+                colors.elevated_surface_background
+            })
+            .opacity(
+                look.opacity
+                    * if look.dimmed {
+                        0.3
+                    } else if node.status == Status::Remove {
+                        0.75
+                    } else {
+                        1.
+                    },
+            )
+            .cursor_pointer()
+            .on_hover(
+                cx.listener(move |this, hovered: &bool, _, cx| this.hover(index, *hovered, cx)),
+            )
+            .on_click(
+                cx.listener(move |this, event: &ClickEvent, _, cx| this.select(index, event, cx)),
+            )
+            .child(
+                v_flex()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Icon::new(node_icon(node))
+                                    .size(IconSize::Small)
+                                    .color(status_color(node.status)),
+                            )
+                            .child(
+                                Label::new(node.title.clone())
+                                    .size(LabelSize::Small)
+                                    .when(node.status == Status::Remove, |label| {
+                                        label.strikethrough()
+                                    })
+                                    .color(if node.status == Status::Ghost {
+                                        Color::Accent
+                                    } else {
+                                        Color::Default
+                                    })
+                                    .truncate(),
+                            ),
+                    )
+                    // From far, only the names are readable.
+                    .when(!look.far, |card| {
+                        card.child(
+                            Label::new(node.detail.clone())
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted)
+                                .truncate(),
+                        )
+                    })
+                    .when_some(first_reason.filter(|_| !look.far), |card, reason| {
+                        card.child(
+                            Label::new(reason)
+                                .size(LabelSize::XSmall)
+                                .color(status_color(node.status))
+                                .truncate(),
+                        )
+                    }),
             )
             .into_any_element()
     }
@@ -1380,10 +1234,191 @@ impl MapModal {
             .into_any_element()
     }
 
+    fn terminal_button(
+        id: &'static str,
+        label: &'static str,
+        command: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        Self::action_button(
+            id,
+            label,
+            IconName::Terminal,
+            move |this, window, cx| this.terminal(command.clone(), window, cx),
+            cx,
+        )
+    }
+
+    fn container_actions(
+        &self,
+        name: String,
+        status: Status,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut actions = Vec::new();
+        let engine = self.engine;
+        let logs = format!("{engine} logs -f --tail 200 {name}");
+        actions.push(Self::terminal_button("map-logs", "Logs", logs, cx));
+        let shell = format!("{engine} exec -it {name} sh");
+        actions.push(Self::terminal_button("map-shell", "Shell", shell, cx));
+        if status == Status::Remove {
+            actions.push(Self::action_button(
+                "map-rm",
+                "Remove the container",
+                IconName::Trash,
+                move |this, window, cx| {
+                    this.confirm_run(
+                        "Remove this stopped container?",
+                        format!("Removing {name}"),
+                        engine,
+                        vec!["rm".into(), name.clone()],
+                        window,
+                        cx,
+                    )
+                },
+                cx,
+            ));
+        }
+        actions
+    }
+
+    fn machine_actions(
+        &self,
+        address: Option<String>,
+        host: Option<String>,
+        ssh: String,
+        playbooks: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut actions = Vec::new();
+        let inventory_arg = self.inventory_arg.clone();
+        actions.push(Self::terminal_button("map-ssh", "SSH", ssh, cx));
+        let production = host
+            .as_ref()
+            .and_then(|host| self.inventory.as_ref()?.production_target(host));
+        if let Some(host) = host.clone() {
+            let inventory_arg = inventory_arg.clone();
+            actions.push(Self::action_button(
+                "map-ping",
+                "Ping",
+                IconName::Rerun,
+                move |this, window, cx| {
+                    if let Ok(args) = ansible::ping_args(&host, inventory_arg.as_deref()) {
+                        this.terminal(ansible::shell_line("ansible", &args), window, cx)
+                    }
+                },
+                cx,
+            ));
+        }
+        let playbooks: Vec<String> = playbooks
+            .into_iter()
+            .filter(|playbook| self.runs_directly(playbook))
+            .collect();
+        for (index, playbook) in playbooks.into_iter().enumerate() {
+            let (host, production, inventory_arg) =
+                (host.clone(), production.clone(), inventory_arg.clone());
+            actions.push(Self::action_button(
+                format!("map-play-{index}"),
+                format!("Run {playbook}"),
+                IconName::PlayFilled,
+                move |this, window, cx| {
+                    if let Ok(args) =
+                        ansible::playbook_args(&playbook, host.as_deref(), inventory_arg.as_deref())
+                    {
+                        this.guarded_terminal(
+                            production.clone(),
+                            this.playbook_line(&args),
+                            window,
+                            cx,
+                        )
+                    }
+                },
+                cx,
+            ));
+        }
+        if let Some(address) = address {
+            actions.push(Self::action_button(
+                "map-declaration",
+                "Open the declaration",
+                IconName::FileCode,
+                move |this, window, cx| {
+                    if let Some((file, line)) = terraform::find_declaration(&this.root, &address) {
+                        this.open_file(file, Some(line), window, cx)
+                    }
+                },
+                cx,
+            ));
+        }
+        actions
+    }
+
+    fn playbook_actions(&self, path: String, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut actions = Vec::new();
+        let inventory_arg = self.inventory_arg.clone();
+        let production = self
+            .inventory
+            .as_ref()
+            .and_then(|inventory| inventory.production_target("all"));
+        for (index, command) in self.ansible_project.commands.iter().enumerate() {
+            // The Ansible tab asks for the values, where there is a form for them.
+            if !command.playbooks.contains(&path) || !command.variables.is_empty() {
+                continue;
+            }
+            let line = command.line.clone();
+            let guard = command.production.clone().filter(|_| !command.dry_run);
+            actions.push(Self::action_button(
+                format!("map-command-{index}"),
+                line.clone(),
+                IconName::PlayFilled,
+                move |this, window, cx| {
+                    this.guarded_terminal(guard.clone(), line.clone(), window, cx)
+                },
+                cx,
+            ));
+        }
+        let direct: &[(&'static str, &'static str, &'static str)] = if self.runs_directly(&path) {
+            &[
+                ("map-run", "Run", ""),
+                ("map-check", "Check (dry run)", " --check --diff"),
+            ]
+        } else {
+            &[]
+        };
+        for &(id, label, extra) in direct {
+            let (path, production, inventory_arg) =
+                (path.clone(), production.clone(), inventory_arg.clone());
+            actions.push(Self::action_button(
+                id,
+                label,
+                IconName::PlayFilled,
+                move |this, window, cx| {
+                    if let Ok(args) = ansible::playbook_args(&path, None, inventory_arg.as_deref())
+                    {
+                        let command = format!("{}{extra}", this.playbook_line(&args));
+                        let guard = if extra.is_empty() {
+                            production.clone()
+                        } else {
+                            None
+                        };
+                        this.guarded_terminal(guard, command, window, cx)
+                    }
+                },
+                cx,
+            ));
+        }
+        actions.push(Self::action_button(
+            "map-open",
+            "Open in the editor",
+            IconName::FileCode,
+            move |this, window, cx| this.open_file(PathBuf::from(&path), None, window, cx),
+            cx,
+        ));
+        actions
+    }
+
     fn node_actions(&self, node: &Node, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut actions = Vec::new();
         let engine = self.engine;
-        let inventory_arg = self.inventory_arg.clone();
         match node.target.clone() {
             Target::None => {}
             Target::File { path, line } => actions.push(Self::action_button(
@@ -1394,40 +1429,7 @@ impl MapModal {
                 cx,
             )),
             Target::Container { name } => {
-                let logs = format!("{engine} logs -f --tail 200 {name}");
-                actions.push(Self::action_button(
-                    "map-logs",
-                    "Logs",
-                    IconName::Terminal,
-                    move |this, window, cx| this.terminal(logs.clone(), window, cx),
-                    cx,
-                ));
-                let shell = format!("{engine} exec -it {name} sh");
-                actions.push(Self::action_button(
-                    "map-shell",
-                    "Shell",
-                    IconName::Terminal,
-                    move |this, window, cx| this.terminal(shell.clone(), window, cx),
-                    cx,
-                ));
-                if node.status == Status::Remove {
-                    actions.push(Self::action_button(
-                        "map-rm",
-                        "Remove the container",
-                        IconName::Trash,
-                        move |this, window, cx| {
-                            this.confirm_run(
-                                "Remove this stopped container?",
-                                format!("Removing {name}"),
-                                engine,
-                                vec!["rm".into(), name.clone()],
-                                window,
-                                cx,
-                            )
-                        },
-                        cx,
-                    ));
-                }
+                actions.extend(self.container_actions(name, node.status, cx))
             }
             Target::DanglingImages => actions.push(Self::action_button(
                 "map-prune",
@@ -1466,155 +1468,19 @@ impl MapModal {
                 host,
                 ssh,
                 playbooks,
-            } => {
-                actions.push(Self::action_button(
-                    "map-ssh",
-                    "SSH",
-                    IconName::Terminal,
-                    move |this, window, cx| this.terminal(ssh.clone(), window, cx),
-                    cx,
-                ));
-                let production = host
-                    .as_ref()
-                    .and_then(|host| self.inventory.as_ref()?.production_target(host));
-                if let Some(host) = host.clone() {
-                    let inventory_arg = inventory_arg.clone();
-                    actions.push(Self::action_button(
-                        "map-ping",
-                        "Ping",
-                        IconName::Rerun,
-                        move |this, window, cx| {
-                            if let Ok(args) = ansible::ping_args(&host, inventory_arg.as_deref()) {
-                                this.terminal(ansible::shell_line("ansible", &args), window, cx)
-                            }
-                        },
-                        cx,
-                    ));
-                }
-                let playbooks: Vec<String> = playbooks
-                    .into_iter()
-                    .filter(|playbook| self.runs_directly(playbook))
-                    .collect();
-                for (index, playbook) in playbooks.into_iter().enumerate() {
-                    let (host, production, inventory_arg) =
-                        (host.clone(), production.clone(), inventory_arg.clone());
-                    actions.push(Self::action_button(
-                        format!("map-play-{index}"),
-                        format!("Run {playbook}"),
-                        IconName::PlayFilled,
-                        move |this, window, cx| {
-                            if let Ok(args) = ansible::playbook_args(
-                                &playbook,
-                                host.as_deref(),
-                                inventory_arg.as_deref(),
-                            ) {
-                                this.guarded_terminal(
-                                    production.clone(),
-                                    this.playbook_line(&args),
-                                    window,
-                                    cx,
-                                )
-                            }
-                        },
-                        cx,
-                    ));
-                }
-                if let Some(address) = address {
-                    actions.push(Self::action_button(
-                        "map-declaration",
-                        "Open the declaration",
-                        IconName::FileCode,
-                        move |this, window, cx| {
-                            if let Some((file, line)) =
-                                terraform::find_declaration(&this.root, &address)
-                            {
-                                this.open_file(file, Some(line), window, cx)
-                            }
-                        },
-                        cx,
-                    ));
-                }
-            }
-            Target::Playbook { path } => {
-                let production = self
-                    .inventory
-                    .as_ref()
-                    .and_then(|inventory| inventory.production_target("all"));
-                for (index, command) in self.ansible_project.commands.iter().enumerate() {
-                    // The Ansible tab asks for the values, where there is a form for them.
-                    if !command.playbooks.contains(&path) || !command.variables.is_empty() {
-                        continue;
-                    }
-                    let line = command.line.clone();
-                    let guard = command.production.clone().filter(|_| !command.dry_run);
-                    actions.push(Self::action_button(
-                        format!("map-command-{index}"),
-                        line.clone(),
-                        IconName::PlayFilled,
-                        move |this, window, cx| {
-                            this.guarded_terminal(guard.clone(), line.clone(), window, cx)
-                        },
-                        cx,
-                    ));
-                }
-                let direct: &[(&'static str, &'static str, &'static str)] =
-                    if self.runs_directly(&path) {
-                        &[
-                            ("map-run", "Run", ""),
-                            ("map-check", "Check (dry run)", " --check --diff"),
-                        ]
-                    } else {
-                        &[]
-                    };
-                for &(id, label, extra) in direct {
-                    let (path, production, inventory_arg) =
-                        (path.clone(), production.clone(), inventory_arg.clone());
-                    actions.push(Self::action_button(
-                        id,
-                        label,
-                        IconName::PlayFilled,
-                        move |this, window, cx| {
-                            if let Ok(args) =
-                                ansible::playbook_args(&path, None, inventory_arg.as_deref())
-                            {
-                                let command = format!("{}{extra}", this.playbook_line(&args));
-                                let guard = if extra.is_empty() {
-                                    production.clone()
-                                } else {
-                                    None
-                                };
-                                this.guarded_terminal(guard, command, window, cx)
-                            }
-                        },
-                        cx,
-                    ));
-                }
-                actions.push(Self::action_button(
-                    "map-open",
-                    "Open in the editor",
-                    IconName::FileCode,
-                    move |this, window, cx| this.open_file(PathBuf::from(&path), None, window, cx),
-                    cx,
-                ));
-            }
+            } => actions.extend(self.machine_actions(address, host, ssh, playbooks, cx)),
+            Target::Playbook { path } => actions.extend(self.playbook_actions(path, cx)),
             Target::Workload {
                 namespace,
                 resource,
             } => {
                 let logs = format!("kubectl logs -f --tail 200 -n {namespace} {resource}");
-                actions.push(Self::action_button(
-                    "map-logs",
-                    "Logs",
-                    IconName::Terminal,
-                    move |this, window, cx| this.terminal(logs.clone(), window, cx),
-                    cx,
-                ));
+                actions.push(Self::terminal_button("map-logs", "Logs", logs, cx));
                 let describe = format!("kubectl describe -n {namespace} {resource}");
-                actions.push(Self::action_button(
+                actions.push(Self::terminal_button(
                     "map-describe",
                     "Describe",
-                    IconName::Terminal,
-                    move |this, window, cx| this.terminal(describe.clone(), window, cx),
+                    describe,
                     cx,
                 ));
             }
@@ -1623,23 +1489,16 @@ impl MapModal {
                 resource,
             } => {
                 let describe = format!("kubectl describe -n {namespace} {resource}");
-                actions.push(Self::action_button(
+                actions.push(Self::terminal_button(
                     "map-describe",
                     "Describe",
-                    IconName::Terminal,
-                    move |this, window, cx| this.terminal(describe.clone(), window, cx),
+                    describe,
                     cx,
                 ));
             }
             Target::Release { name, namespace } => {
                 let history = format!("helm history {name} --namespace {namespace}");
-                actions.push(Self::action_button(
-                    "map-history",
-                    "History",
-                    IconName::Terminal,
-                    move |this, window, cx| this.terminal(history.clone(), window, cx),
-                    cx,
-                ));
+                actions.push(Self::terminal_button("map-history", "History", history, cx));
             }
         }
         let agent_label = match node.status {
@@ -1785,13 +1644,153 @@ impl MapModal {
     }
 }
 
-impl Render for MapModal {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.fit();
-        self.center_on_tool();
-        let viewport = window.viewport_size();
+impl MapModal {
+    fn render_header(&self, project: bool, cx: &mut Context<Self>) -> AnyElement {
         let counts = self.full.as_ref().map(Map::counts);
-        let (fix, suggest) = counts.map_or((0, 0), |(_, fix, add, remove)| (fix, add + remove));
+        let linked_buttons: Vec<_> = self
+            .linked
+            .iter()
+            .enumerate()
+            .map(|(index, folder)| {
+                let name = folder
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let folder = folder.clone();
+                Button::new(("map-linked", index), format!("+ {name}"))
+                    .label_size(LabelSize::Small)
+                    .color(Color::Accent)
+                    .tooltip(Tooltip::text("Linked project: click to remove the link"))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.set_links(vec![folder.clone()], false, cx);
+                    }))
+            })
+            .collect();
+        let show_buttons = [("Project", false), ("Agents", true)].map(|(label, agents)| {
+            Button::new(label, label)
+                .label_size(LabelSize::Small)
+                .toggle_state(self.showing_agents == agents)
+                .on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| this.choose_agents(agents, cx)),
+                )
+        });
+        h_flex()
+            .flex_none()
+            .px_3()
+            .py_2()
+            .gap_2()
+            .justify_between()
+            .border_b_1()
+            .border_color(cx.theme().colors().border)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .min_w_0()
+                    .child(Headline::new("Map").size(HeadlineSize::Small))
+                    .children(show_buttons)
+                    .when_some(counts.filter(|_| project), |row, (fine, ..)| {
+                        row.child(
+                            Label::new(format!("{fine} in place"))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        )
+                    })
+                    .when(
+                        project && self.undeployed && self.outside_count > 0 && !self.outside,
+                        |row| {
+                            row.child(
+                                Label::new("Nothing running here belongs to this project")
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            )
+                        },
+                    )
+                    .when(project, |row| row.children(linked_buttons))
+                    .when_some(self.status.clone(), |row, (status, color)| {
+                        row.child(
+                            div().max_w(px(280.)).child(
+                                Label::new(status)
+                                    .size(LabelSize::XSmall)
+                                    .color(color)
+                                    .truncate(),
+                            ),
+                        )
+                    }),
+            )
+            .child(self.render_toolbar(project, cx))
+            .into_any_element()
+    }
+
+    fn render_toolbar(&self, project: bool, cx: &mut Context<Self>) -> AnyElement {
+        let (problems_button, suggestions_button) = self.filter_buttons(cx);
+        let outside_button = Button::new(
+            "map-outside",
+            format!("Other projects · {}", self.outside_count),
+        )
+        .label_size(LabelSize::Small)
+        .toggle_state(self.outside)
+        .color(Color::Muted)
+        .tooltip(Tooltip::text(
+            "Show what runs here without a link to this project",
+        ))
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.toggle_outside(cx);
+        }));
+        h_flex()
+            .gap_1()
+            .when(project, |row| {
+                row.when(self.tool.is_some(), |row| {
+                    row.child(
+                        Button::new("map-whole-chain", "Whole chain")
+                            .label_size(LabelSize::Small)
+                            .tooltip(Tooltip::text("Show every tool at full strength"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.tool = None;
+                                cx.notify();
+                            })),
+                    )
+                })
+                .when(self.outside_count > 0, |row| row.child(outside_button))
+                .child(
+                    IconButton::new("map-link", IconName::Link)
+                        .icon_size(IconSize::Small)
+                        .tooltip(Tooltip::text("Link another project to this one"))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.link_project(cx))),
+                )
+                .child(
+                    Button::new("map-fit", format!("{}%", (self.zoom * 100.).round()))
+                        .label_size(LabelSize::Small)
+                        .tooltip(Tooltip::text(
+                            "Show the whole map. Ctrl and the wheel zoom.",
+                        ))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.fitting = true;
+                            this.fitted = None;
+                            cx.notify();
+                        })),
+                )
+                .child(problems_button)
+                .child(suggestions_button)
+                .child(
+                    IconButton::new("map-refresh", IconName::RotateCw)
+                        .icon_size(IconSize::Small)
+                        .tooltip(Tooltip::text("Reload every tool"))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.state.update(cx, |state, cx| state.refresh(cx));
+                        })),
+                )
+            })
+            .child(
+                IconButton::new("map-close", IconName::Close)
+                    .icon_size(IconSize::Small)
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(DismissEvent))),
+            )
+            .into_any_element()
+    }
+
+    fn filter_buttons(&self, cx: &mut Context<Self>) -> (Button, Button) {
+        let (_, fix, add, remove) = self.full.as_ref().map(Map::counts).unwrap_or_default();
+        let suggest = add + remove;
         let problems_button = Button::new(
             "map-problems",
             if fix > 0 {
@@ -1832,38 +1831,15 @@ impl Render for MapModal {
             this.suggestions = !this.suggestions;
             this.apply_view(cx);
         }));
-        let outside_button = Button::new(
-            "map-outside",
-            format!("Other projects · {}", self.outside_count),
-        )
-        .label_size(LabelSize::Small)
-        .toggle_state(self.outside)
-        .color(Color::Muted)
-        .tooltip(Tooltip::text(
-            "Show what runs here without a link to this project",
-        ))
-        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-            this.toggle_outside(cx);
-        }));
-        let linked_buttons: Vec<_> = self
-            .linked
-            .iter()
-            .enumerate()
-            .map(|(index, folder)| {
-                let name = folder
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let folder = folder.clone();
-                Button::new(("map-linked", index), format!("+ {name}"))
-                    .label_size(LabelSize::Small)
-                    .color(Color::Accent)
-                    .tooltip(Tooltip::text("Linked project: click to remove the link"))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.set_links(vec![folder.clone()], false, cx);
-                    }))
-            })
-            .collect();
+        (problems_button, suggestions_button)
+    }
+}
+
+impl Render for MapModal {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.fit();
+        self.center_on_tool();
+        let viewport = window.viewport_size();
         let agents = self.shown_agents();
         let project = agents.is_none();
         let body = match agents {
@@ -1882,14 +1858,6 @@ impl Render for MapModal {
                     .into_any_element()
             }
         };
-        let show_buttons = [("Project", false), ("Agents", true)].map(|(label, agents)| {
-            Button::new(label, label)
-                .label_size(LabelSize::Small)
-                .toggle_state(self.showing_agents == agents)
-                .on_click(
-                    cx.listener(move |this, _: &ClickEvent, _, cx| this.choose_agents(agents, cx)),
-                )
-        });
         v_flex()
             .key_context("AtelierMap")
             .track_focus(&self.focus_handle)
@@ -1903,118 +1871,7 @@ impl Render for MapModal {
             .w(viewport.width * 0.98)
             .h(viewport.height * 0.94)
             .overflow_hidden()
-            .child(
-                h_flex()
-                    .flex_none()
-                    .px_3()
-                    .py_2()
-                    .gap_2()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(cx.theme().colors().border)
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .min_w_0()
-                            .child(Headline::new("Map").size(HeadlineSize::Small))
-                            .children(show_buttons)
-                            .when_some(counts.filter(|_| project), |row, (fine, ..)| {
-                                row.child(
-                                    Label::new(format!("{fine} in place"))
-                                        .size(LabelSize::Small)
-                                        .color(Color::Muted),
-                                )
-                            })
-                            .when(
-                                project
-                                    && self.undeployed
-                                    && self.outside_count > 0
-                                    && !self.outside,
-                                |row| {
-                                    row.child(
-                                        Label::new("Nothing running here belongs to this project")
-                                            .size(LabelSize::Small)
-                                            .color(Color::Muted),
-                                    )
-                                },
-                            )
-                            .when(project, |row| row.children(linked_buttons))
-                            .when_some(self.status.clone(), |row, (status, color)| {
-                                row.child(
-                                    div().max_w(px(280.)).child(
-                                        Label::new(status)
-                                            .size(LabelSize::XSmall)
-                                            .color(color)
-                                            .truncate(),
-                                    ),
-                                )
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .when(project, |row| {
-                                row.when(self.tool.is_some(), |row| {
-                                    row.child(
-                                        Button::new("map-whole-chain", "Whole chain")
-                                            .label_size(LabelSize::Small)
-                                            .tooltip(Tooltip::text(
-                                                "Show every tool at full strength",
-                                            ))
-                                            .on_click(cx.listener(
-                                                |this, _: &ClickEvent, _, cx| {
-                                                    this.tool = None;
-                                                    cx.notify();
-                                                },
-                                            )),
-                                    )
-                                })
-                                .when(self.outside_count > 0, |row| row.child(outside_button))
-                                .child(
-                                    IconButton::new("map-link", IconName::Link)
-                                        .icon_size(IconSize::Small)
-                                        .tooltip(Tooltip::text("Link another project to this one"))
-                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                            this.link_project(cx)
-                                        })),
-                                )
-                                .child(
-                                    Button::new(
-                                        "map-fit",
-                                        format!("{}%", (self.zoom * 100.).round()),
-                                    )
-                                    .label_size(LabelSize::Small)
-                                    .tooltip(Tooltip::text(
-                                        "Show the whole map. Ctrl and the wheel zoom.",
-                                    ))
-                                    .on_click(cx.listener(
-                                        |this, _: &ClickEvent, _, cx| {
-                                            this.fitting = true;
-                                            this.fitted = None;
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                                .child(problems_button)
-                                .child(suggestions_button)
-                                .child(
-                                    IconButton::new("map-refresh", IconName::RotateCw)
-                                        .icon_size(IconSize::Small)
-                                        .tooltip(Tooltip::text("Reload every tool"))
-                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                            this.state.update(cx, |state, cx| state.refresh(cx));
-                                        })),
-                                )
-                            })
-                            .child(
-                                IconButton::new("map-close", IconName::Close)
-                                    .icon_size(IconSize::Small)
-                                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                                        cx.emit(DismissEvent)
-                                    })),
-                            ),
-                    ),
-            )
+            .child(self.render_header(project, cx))
             .child(div().flex_1().min_h_0().child(body))
     }
 }
@@ -2063,5 +1920,62 @@ mod tests {
         map.update(cx, |map, cx| map.toggle_outside(cx));
         cx.run_until_parked();
         assert!(!shown(&open("/map-test/shop", cx), cx));
+    }
+
+    #[gpui::test]
+    async fn draws_zones_cards_and_links(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let state = cx.new(|cx| DevOpsState::new(project, cx));
+        let (modal, cx) = cx.add_window_view(|_, cx| {
+            let root = PathBuf::from("/map-test/drawn");
+            MapModal::new(WeakEntity::new_invalid(), state, root, None, None, cx)
+        });
+        cx.run_until_parked();
+
+        let container =
+            |name: &str, state: &str| (name.into(), state.into(), "Up".into(), "shop:1".into());
+        let full = map::build(Input {
+            root_name: "shop".into(),
+            dockerfile: Some("FROM node\n".into()),
+            containers: vec![container("web", "running"), container("old", "exited")],
+            container_links: vec![("web".into(), vec!["uploads".into()], Vec::new())],
+            ..Input::default()
+        });
+        assert!(!full.edges.is_empty());
+        modal.update(cx, |modal, cx| {
+            modal.full = Some(full);
+            modal.problems = true;
+            modal.suggestions = true;
+            modal.apply_view(cx);
+        });
+        cx.run_until_parked();
+
+        let cards = modal.read_with(cx, |modal, _| {
+            modal.map.as_ref().expect("the map is built").nodes.len()
+        });
+        for card in 0..cards {
+            modal.update(cx, |modal, cx| {
+                modal.selected = vec![card];
+                modal.hover(card, true, cx);
+            });
+            cx.run_until_parked();
+        }
+        modal.update(cx, |modal, cx| {
+            // Set while drawing, once a first frame gave the size of the view.
+            assert_eq!(modal.fitted.map(|(fitted, _)| fitted), Some(cards));
+            modal.hover(0, false, cx);
+            assert_eq!(
+                modal.hovered,
+                Some(cards - 1),
+                "another card keeps the hover"
+            );
+            modal.hover(cards - 1, false, cx);
+            assert_eq!(modal.hovered, None);
+        });
     }
 }

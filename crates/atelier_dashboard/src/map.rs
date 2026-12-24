@@ -968,72 +968,52 @@ impl Namespace {
     }
 }
 
-pub fn build(input: Input) -> Map {
-    let mut map = Map::default();
-    let source = input
-        .pipeline
-        .as_ref()
-        .map(|(pipeline, _)| pipeline.source.to_lowercase())
-        .unwrap_or_default();
-
-    // Code & CI: one card per job, ghosts for what the DevSecOps audit misses.
-    let mut build_jobs = Vec::new();
-    let mut deploy_jobs = Vec::new();
-    let ci = map.zone(Layer::Ci, "Pipeline", "step by step", None);
-    match &input.pipeline {
-        Some((pipeline, checks)) => {
-            (build_jobs, deploy_jobs) = push_pipeline(&mut map, ci, pipeline, checks);
-        }
-        None => {
-            map.push_in(
-                ci,
-                Node::ghost(
-                    Layer::Ci,
-                    "CI pipeline",
-                    "Nothing tests or builds the project on each push.",
-                ),
+/// The card of the project's own image, with what its Dockerfile should do better.
+fn dockerfile_node(name: &str, dockerfile: &str) -> Node {
+    let mut node = Node::new(
+        Layer::Build,
+        name,
+        "image built from the Dockerfile",
+        Target::File {
+            path: PathBuf::from("Dockerfile"),
+            line: None,
+        },
+    );
+    for (number, line) in dockerfile.lines().enumerate() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if let ["FROM", image, ..] = words.as_slice()
+            && (image.ends_with(":latest") || !image.contains(':'))
+            && !image.contains('@')
+            && *image != "scratch"
+        {
+            node.flag(
+                format!("Base image {image} is not pinned (line {})", number + 1),
+                false,
             );
         }
     }
+    if !dockerfile
+        .lines()
+        .any(|line| line.trim_start().starts_with("USER "))
+    {
+        node.flag("Runs as root: no USER instruction", false);
+    }
+    node.prompt = Some(
+        "Harden the project's Dockerfile: pin the base image, run as a non-root user, and \
+         keep the image small. Explain each change."
+            .to_string(),
+    );
+    node
+}
 
-    // Build: the project's own image.
+/// The images the project builds, linked to the jobs that build them. Returns the one of the
+/// root's Dockerfile.
+fn push_images(map: &mut Map, input: &Input, build_jobs: &[usize]) -> Option<usize> {
     let build = map.zone(Layer::Build, "Image", "what the pipeline ships", None);
-    let project_image = input.dockerfile.as_ref().map(|dockerfile| {
-        let mut node = Node::new(
-            Layer::Build,
-            input.root_name.clone(),
-            "image built from the Dockerfile",
-            Target::File {
-                path: PathBuf::from("Dockerfile"),
-                line: None,
-            },
-        );
-        for (number, line) in dockerfile.lines().enumerate() {
-            let words: Vec<&str> = line.split_whitespace().collect();
-            if let ["FROM", image, ..] = words.as_slice()
-                && (image.ends_with(":latest") || !image.contains(':'))
-                && !image.contains('@')
-                && *image != "scratch"
-            {
-                node.flag(
-                    format!("Base image {image} is not pinned (line {})", number + 1),
-                    false,
-                );
-            }
-        }
-        if !dockerfile
-            .lines()
-            .any(|line| line.trim_start().starts_with("USER "))
-        {
-            node.flag("Runs as root: no USER instruction", false);
-        }
-        node.prompt = Some(
-            "Harden the project's Dockerfile: pin the base image, run as a non-root user, and \
-             keep the image small. Explain each change."
-                .to_string(),
-        );
-        map.push_in(build, node)
-    });
+    let project_image = input
+        .dockerfile
+        .as_ref()
+        .map(|dockerfile| map.push_in(build, dockerfile_node(&input.root_name, dockerfile)));
     for (name, path) in &input.images {
         let node = Node::new(
             Layer::Build,
@@ -1045,7 +1025,7 @@ pub fn build(input: Input) -> Map {
             },
         );
         let index = map.push_in(build, node);
-        for job in &build_jobs {
+        for job in build_jobs {
             map.link(*job, index);
         }
     }
@@ -1070,287 +1050,332 @@ pub fn build(input: Input) -> Map {
         map.push_in(build, node);
     }
     if let Some(image) = project_image {
-        for job in &build_jobs {
+        for job in build_jobs {
             map.link(*job, image);
         }
     }
+    project_image
+}
 
-    let charts = (!input.charts.is_empty())
+fn push_charts<'a>(map: &mut Map, project_charts: &'a [Chart]) -> Vec<(&'a Chart, usize)> {
+    let zone = (!project_charts.is_empty())
         .then(|| map.zone(Layer::Build, "Helm charts", "in the project", None));
-    let mut chart_nodes = Vec::new();
-    for chart in &input.charts {
+    project_charts
+        .iter()
+        .map(|chart| {
+            let mut node = Node::new(
+                Layer::Build,
+                chart.name.clone(),
+                format!("chart · {}", chart.version),
+                Target::File {
+                    path: chart.path.clone(),
+                    line: None,
+                },
+            );
+            node.parent = zone;
+            (chart, map.push(node))
+        })
+        .collect()
+}
+
+/// A Terraform network or subnet drawn as a zone.
+struct NetworkZone {
+    card: usize,
+    rank: u8,
+    id: Option<String>,
+}
+
+impl NetworkZone {
+    fn holds(&self, resource: &StateResource) -> bool {
+        self.id
+            .as_ref()
+            .is_some_and(|id| resource.refs.contains(id))
+    }
+}
+
+/// Networks become zones, subnets inside their network. The rest goes inside what it points at.
+fn push_networks(map: &mut Map, zone: usize, resources: &[StateResource]) -> Vec<NetworkZone> {
+    let mut networks: Vec<NetworkZone> = Vec::new();
+    let mut ranked: Vec<(&StateResource, u8)> = resources
+        .iter()
+        .filter_map(|resource| {
+            terraform::network_rank(&resource.kind, &resource.name).map(|rank| (resource, rank))
+        })
+        .collect();
+    ranked.sort_by_key(|(_, rank)| *rank);
+    for (resource, rank) in ranked {
         let mut node = Node::new(
-            Layer::Build,
-            chart.name.clone(),
-            format!("chart · {}", chart.version),
-            Target::File {
-                path: chart.path.clone(),
-                line: None,
+            Layer::Infra,
+            resource
+                .label
+                .clone()
+                .unwrap_or_else(|| resource.name.clone()),
+            if rank == 0 { "network" } else { "subnet" }.to_string() + " · " + &resource.kind,
+            Target::Resource {
+                address: resource.address.clone(),
             },
         );
-        node.parent = charts;
-        chart_nodes.push((chart, map.push(node)));
-    }
-
-    // Configuration and infrastructure: playbooks, machines, the rest of the state.
-    let inventory = input.ansible.as_ref().map(|(inventory, _)| inventory);
-    let mut machine_of_host: Vec<(String, usize)> = Vec::new();
-    let mut machines_without_host = Vec::new();
-    if let Some((resources, facts)) = &input.terraform {
-        let zone = map.zone(Layer::Infra, "Terraform", "what the state manages", None);
-        // Networks become zones, subnets inside their network, the rest inside what it points at.
-        let mut networks: Vec<(usize, u8, Option<String>, Vec<String>)> = Vec::new();
-        let mut ranked: Vec<(&StateResource, u8)> = resources
+        node.zone = true;
+        let parent = networks
             .iter()
-            .filter_map(|resource| {
-                terraform::network_rank(&resource.kind, &resource.name).map(|rank| (resource, rank))
+            .find(|network| network.holds(resource))
+            .map(|network| network.card)
+            .or_else(|| {
+                // A subnet with no visible link goes in the only network there is.
+                let lower: Vec<usize> = networks
+                    .iter()
+                    .filter(|network| network.rank < rank)
+                    .map(|network| network.card)
+                    .collect();
+                (lower.len() == 1).then(|| lower[0])
             })
-            .collect();
-        ranked.sort_by_key(|(_, rank)| *rank);
-        for (resource, rank) in ranked {
-            let mut node = Node::new(
-                Layer::Infra,
-                resource
-                    .label
-                    .clone()
-                    .unwrap_or_else(|| resource.name.clone()),
-                if rank == 0 { "network" } else { "subnet" }.to_string() + " · " + &resource.kind,
-                Target::Resource {
-                    address: resource.address.clone(),
-                },
-            );
-            node.zone = true;
-            let parent = networks
-                .iter()
-                .find(|(_, _, id, _)| id.as_ref().is_some_and(|id| resource.refs.contains(id)))
-                .map(|(index, ..)| *index)
-                .or_else(|| {
-                    // A subnet with no visible link goes in the only network there is.
-                    let lower: Vec<usize> = networks
-                        .iter()
-                        .filter(|(_, network_rank, ..)| *network_rank < rank)
-                        .map(|(index, ..)| *index)
-                        .collect();
-                    (lower.len() == 1).then(|| lower[0])
-                })
-                .unwrap_or(zone);
-            node.parent = Some(parent);
-            let index = map.push(node);
-            networks.push((index, rank, resource.id.clone(), resource.refs.clone()));
-        }
-        let home_of = |resource: &StateResource| {
-            networks
-                .iter()
-                .rev()
-                .find(|(_, _, id, _)| id.as_ref().is_some_and(|id| resource.refs.contains(id)))
-                .map(|(index, ..)| *index)
-                .unwrap_or(zone)
-        };
-        if !facts.remote_backend {
-            map.push_in(
-                zone,
-                Node::ghost(
-                    Layer::Infra,
-                    "Remote state with locking",
-                    "The state lives on one machine: two applies can corrupt it, and losing it \
-                 loses track of the infrastructure.",
-                ),
-            );
-        }
-        if !facts.pinned_version {
-            map.push_in(
-                zone,
-                Node::ghost(
-                    Layer::Infra,
-                    "Pinned Terraform version",
-                    "Without required_version, another Terraform version can rewrite the state.",
-                ),
-            );
-        }
-        for resource in resources {
-            if terraform::network_rank(&resource.kind, &resource.name).is_some() {
-                continue;
-            }
-            let home = home_of(resource);
-            let short = format!("{}.{}", resource.kind, resource.name);
-            if terraform::is_machine(&resource.kind) {
-                let host = inventory.and_then(|inventory| {
-                    inventory.hostvars.keys().find(|host| {
-                        let address = inventory.var_of(host, "ansible_host");
-                        resource.ip.is_some() && address == resource.ip
-                            || Some(host.as_str()) == resource.label.as_deref()
-                            || **host == resource.name
-                    })
-                });
-                let ssh = match (host, inventory) {
-                    (Some(host), Some(inventory)) => inventory.ssh_command(host),
-                    _ => format!(
-                        "ssh {}",
-                        resource.ip.clone().unwrap_or_else(|| resource.name.clone())
-                    ),
-                };
-                let detail = resource
-                    .ip
-                    .clone()
-                    .unwrap_or_else(|| "no address yet".into());
-                let node = Node::new(
-                    Layer::Infra,
-                    resource
-                        .label
-                        .clone()
-                        .unwrap_or_else(|| resource.name.clone()),
-                    format!("{} · {detail}", resource.kind),
-                    Target::Machine {
-                        address: Some(resource.address.clone()),
-                        host: host.cloned(),
-                        ssh,
-                        playbooks: Vec::new(),
-                    },
-                );
-                let index = map.push_in(home, node);
-                match host {
-                    Some(host) => machine_of_host.push((host.clone(), index)),
-                    None => machines_without_host.push(index),
-                }
-            } else {
-                let mut node = Node::new(
-                    Layer::Infra,
-                    resource.name.clone(),
-                    match &resource.module {
-                        Some(module) => format!("{} · {module}", resource.kind),
-                        None => resource.kind.clone(),
-                    },
-                    Target::Resource {
-                        address: resource.address.clone(),
-                    },
-                );
-                if terraform::is_stateful(&resource.kind) && !facts.protected.contains(&short) {
-                    node.flag(
-                        "Holds data but has no prevent_destroy: one plan can delete it",
-                        false,
-                    );
-                    node.prompt = Some(format!(
-                        "Protect the Terraform resource {} against accidental destruction \
-                         (lifecycle prevent_destroy) and explain the trade-off.",
-                        resource.address
-                    ));
-                }
-                map.push_in(home, node);
-            }
-        }
+            .unwrap_or(zone);
+        node.parent = Some(parent);
+        networks.push(NetworkZone {
+            card: map.push(node),
+            rank,
+            id: resource.id.clone(),
+        });
     }
+    networks
+}
 
-    if let Some((inventory, playbooks)) = &input.ansible {
-        // Hosts that no Terraform machine stands for get their own card, in their group.
-        let servers = map.zone(Layer::Infra, "Servers", "Ansible inventory", None);
-        let mut group_zones: Vec<(String, usize)> = Vec::new();
-        let ansible_zone = map.zone(Layer::Config, "Ansible", "configures the servers", None);
-        for host in inventory.hostvars.keys() {
-            if machine_of_host.iter().any(|(known, _)| known == host) {
-                continue;
-            }
-            let group = inventory
-                .groups
-                .iter()
-                .find(|(name, hosts)| name != "all" && name != "ungrouped" && hosts.contains(host))
-                .map(|(name, _)| name.clone())
-                .unwrap_or_else(|| "ungrouped".to_string());
-            let group_zone = match group_zones.iter().find(|(name, _)| *name == group) {
-                Some((_, zone)) => *zone,
-                None => {
-                    let zone = map.zone(Layer::Infra, &group, "group", Some(servers));
-                    group_zones.push((group, zone));
-                    zone
-                }
-            };
-            let node = Node::new(
-                Layer::Infra,
-                host.clone(),
-                format!("server · {}", inventory.address(host)),
-                Target::Machine {
-                    address: None,
-                    host: Some(host.clone()),
-                    ssh: inventory.ssh_command(host),
-                    playbooks: Vec::new(),
-                },
-            );
-            let index = map.push_in(group_zone, node);
-            machine_of_host.push((host.clone(), index));
-        }
-        let mut configured = Vec::new();
-        for (path, hosts) in playbooks {
-            let targeted = inventory.targeted(hosts);
-            let mut node = Node::new(
-                Layer::Config,
-                path.clone(),
-                match targeted.len() {
-                    1 => "1 host".to_string(),
-                    count => format!("{count} hosts"),
-                },
-                Target::Playbook { path: path.clone() },
-            );
-            if targeted.is_empty() {
-                node.mark_removable(
-                    format!("Targets {} but no inventory host matches", hosts.join(", ")),
-                    Some(format!(
-                        "The Ansible playbook {path} targets no host of the inventory. Check \
-                         whether it is dead code: if so remove it, otherwise fix its hosts \
-                         pattern. Explain your conclusion."
-                    )),
-                );
-            }
-            let index = map.push_in(ansible_zone, node);
-            for host in &targeted {
-                if let Some((_, machine)) = machine_of_host.iter().find(|(known, _)| known == host)
-                {
-                    map.link(index, *machine);
-                    configured.push(*machine);
-                    if let Target::Machine { playbooks, .. } = &mut map.nodes[*machine].target {
-                        playbooks.push(path.clone());
-                    }
-                }
-            }
-            if source.contains("ansible") {
-                for job in &deploy_jobs {
-                    map.link(*job, index);
-                }
-            }
-        }
-        for (_, machine) in &machine_of_host {
-            if !configured.contains(machine) {
-                map.nodes[*machine].flag("No playbook configures it", false);
-            }
-        }
-        for machine in &machines_without_host {
-            map.nodes[*machine].flag("Not in the Ansible inventory: nothing configures it", false);
-        }
-    } else if !machines_without_host.is_empty() {
-        let config = map.zone(Layer::Config, "Configuration", "", None);
+/// The card of a machine of the state, and the inventory host that stands for the same one.
+fn machine_node(resource: &StateResource, inventory: Option<&Inventory>) -> (Node, Option<String>) {
+    let host = inventory.and_then(|inventory| {
+        inventory.hostvars.keys().find(|host| {
+            let address = inventory.var_of(host, "ansible_host");
+            resource.ip.is_some() && address == resource.ip
+                || Some(host.as_str()) == resource.label.as_deref()
+                || **host == resource.name
+        })
+    });
+    let ssh = match (host, inventory) {
+        (Some(host), Some(inventory)) => inventory.ssh_command(host),
+        _ => format!(
+            "ssh {}",
+            resource.ip.clone().unwrap_or_else(|| resource.name.clone())
+        ),
+    };
+    let detail = resource
+        .ip
+        .clone()
+        .unwrap_or_else(|| "no address yet".into());
+    let node = Node::new(
+        Layer::Infra,
+        resource
+            .label
+            .clone()
+            .unwrap_or_else(|| resource.name.clone()),
+        format!("{} · {detail}", resource.kind),
+        Target::Machine {
+            address: Some(resource.address.clone()),
+            host: host.cloned(),
+            ssh,
+            playbooks: Vec::new(),
+        },
+    );
+    (node, host.cloned())
+}
+
+fn resource_node(resource: &StateResource, facts: &ConfigFacts) -> Node {
+    let short = format!("{}.{}", resource.kind, resource.name);
+    let mut node = Node::new(
+        Layer::Infra,
+        resource.name.clone(),
+        match &resource.module {
+            Some(module) => format!("{} · {module}", resource.kind),
+            None => resource.kind.clone(),
+        },
+        Target::Resource {
+            address: resource.address.clone(),
+        },
+    );
+    if terraform::is_stateful(&resource.kind) && !facts.protected.contains(&short) {
+        node.flag(
+            "Holds data but has no prevent_destroy: one plan can delete it",
+            false,
+        );
+        node.prompt = Some(format!(
+            "Protect the Terraform resource {} against accidental destruction \
+             (lifecycle prevent_destroy) and explain the trade-off.",
+            resource.address
+        ));
+    }
+    node
+}
+
+/// The machines on the map, for the playbooks to point at.
+#[derive(Default)]
+struct Machines {
+    /// `(inventory host, card)`.
+    of_host: Vec<(String, usize)>,
+    without_host: Vec<usize>,
+}
+
+fn push_terraform(
+    map: &mut Map,
+    resources: &[StateResource],
+    facts: &ConfigFacts,
+    inventory: Option<&Inventory>,
+) -> Machines {
+    let zone = map.zone(Layer::Infra, "Terraform", "what the state manages", None);
+    let networks = push_networks(map, zone, resources);
+    if !facts.remote_backend {
         map.push_in(
-            config,
+            zone,
             Node::ghost(
-                Layer::Config,
-                "Configuration management",
-                "Terraform creates machines but nothing configures them in a repeatable way.",
+                Layer::Infra,
+                "Remote state with locking",
+                "The state lives on one machine: two applies can corrupt it, and losing it \
+                 loses track of the infrastructure.",
             ),
         );
     }
-
-    // Runtime: containers, workloads, releases.
-    let image_matches = |image: &str| {
-        let image = image.to_lowercase();
-        let own = !input.root_name.is_empty() && image.contains(&input.root_name.to_lowercase());
-        let chart = input
-            .chart_images
+    if !facts.pinned_version {
+        map.push_in(
+            zone,
+            Node::ghost(
+                Layer::Infra,
+                "Pinned Terraform version",
+                "Without required_version, another Terraform version can rewrite the state.",
+            ),
+        );
+    }
+    let mut machines = Machines::default();
+    for resource in resources {
+        if terraform::network_rank(&resource.kind, &resource.name).is_some() {
+            continue;
+        }
+        let home = networks
             .iter()
-            .any(|repository| image.contains(&repository.to_lowercase()));
-        own || chart
-    };
-    let mut runtime_images = Vec::new();
-    let computer = (!input.containers.is_empty())
-        .then(|| map.zone(Layer::Runtime, "This computer", "containers", None));
-    let cluster = (!input.workloads.is_empty() || !input.releases.is_empty())
-        .then(|| map.zone(Layer::Runtime, "Kubernetes", "current context", None));
+            .rev()
+            .find(|network| network.holds(resource))
+            .map_or(zone, |network| network.card);
+        if !terraform::is_machine(&resource.kind) {
+            map.push_in(home, resource_node(resource, facts));
+            continue;
+        }
+        let (node, host) = machine_node(resource, inventory);
+        let index = map.push_in(home, node);
+        match host {
+            Some(host) => machines.of_host.push((host, index)),
+            None => machines.without_host.push(index),
+        }
+    }
+    machines
+}
+
+/// Hosts that no Terraform machine stands for get their own card, in their group.
+fn push_servers(map: &mut Map, servers: usize, inventory: &Inventory, machines: &mut Machines) {
+    let mut group_zones: Vec<(String, usize)> = Vec::new();
+    for host in inventory.hostvars.keys() {
+        if machines.of_host.iter().any(|(known, _)| known == host) {
+            continue;
+        }
+        let group = inventory
+            .groups
+            .iter()
+            .find(|(name, hosts)| name != "all" && name != "ungrouped" && hosts.contains(host))
+            .map(|(name, _)| name.clone())
+            .unwrap_or_else(|| "ungrouped".to_string());
+        let group_zone = match group_zones.iter().find(|(name, _)| *name == group) {
+            Some((_, zone)) => *zone,
+            None => {
+                let zone = map.zone(Layer::Infra, &group, "group", Some(servers));
+                group_zones.push((group, zone));
+                zone
+            }
+        };
+        let node = Node::new(
+            Layer::Infra,
+            host.clone(),
+            format!("server · {}", inventory.address(host)),
+            Target::Machine {
+                address: None,
+                host: Some(host.clone()),
+                ssh: inventory.ssh_command(host),
+                playbooks: Vec::new(),
+            },
+        );
+        let index = map.push_in(group_zone, node);
+        machines.of_host.push((host.clone(), index));
+    }
+}
+
+fn push_ansible(
+    map: &mut Map,
+    inventory: &Inventory,
+    playbooks: &[(String, Vec<String>)],
+    mut machines: Machines,
+    deploy_jobs: &[usize],
+) {
+    let servers = map.zone(Layer::Infra, "Servers", "Ansible inventory", None);
+    let ansible_zone = map.zone(Layer::Config, "Ansible", "configures the servers", None);
+    push_servers(map, servers, inventory, &mut machines);
+    let mut configured = Vec::new();
+    for (path, hosts) in playbooks {
+        let targeted = inventory.targeted(hosts);
+        let mut node = Node::new(
+            Layer::Config,
+            path.clone(),
+            match targeted.len() {
+                1 => "1 host".to_string(),
+                count => format!("{count} hosts"),
+            },
+            Target::Playbook { path: path.clone() },
+        );
+        if targeted.is_empty() {
+            node.mark_removable(
+                format!("Targets {} but no inventory host matches", hosts.join(", ")),
+                Some(format!(
+                    "The Ansible playbook {path} targets no host of the inventory. Check \
+                     whether it is dead code: if so remove it, otherwise fix its hosts \
+                     pattern. Explain your conclusion."
+                )),
+            );
+        }
+        let index = map.push_in(ansible_zone, node);
+        for host in &targeted {
+            if let Some((_, machine)) = machines.of_host.iter().find(|(known, _)| known == host) {
+                map.link(index, *machine);
+                configured.push(*machine);
+                if let Target::Machine { playbooks, .. } = &mut map.nodes[*machine].target {
+                    playbooks.push(path.clone());
+                }
+            }
+        }
+        for job in deploy_jobs {
+            map.link(*job, index);
+        }
+    }
+    for (_, machine) in &machines.of_host {
+        if !configured.contains(machine) {
+            map.nodes[*machine].flag("No playbook configures it", false);
+        }
+    }
+    for machine in &machines.without_host {
+        map.nodes[*machine].flag("Not in the Ansible inventory: nothing configures it", false);
+    }
+}
+
+/// The image comes from the project: its own name, or one of its charts.
+fn is_project_image(input: &Input, image: &str) -> bool {
+    let image = image.to_lowercase();
+    let own = !input.root_name.is_empty() && image.contains(&input.root_name.to_lowercase());
+    let chart = input
+        .chart_images
+        .iter()
+        .any(|repository| image.contains(&repository.to_lowercase()));
+    own || chart
+}
+
+fn push_containers(
+    map: &mut Map,
+    input: &Input,
+    computer: Option<usize>,
+    project_image: Option<usize>,
+) {
     let volumes: BTreeSet<&str> = input
         .container_links
         .iter()
@@ -1372,10 +1397,7 @@ pub fn build(input: Input) -> Map {
                 map.nodes[step].step = true;
                 step
             };
-            (
-                Some(step(&mut map, "Containers")),
-                Some(step(&mut map, "Volumes")),
-            )
+            (Some(step(map, "Containers")), Some(step(map, "Volumes")))
         }
         None => (computer, None),
     };
@@ -1415,13 +1437,48 @@ pub fn build(input: Input) -> Map {
                 map.link(index, *card);
             }
         }
-        runtime_images.push(image.clone());
         if let Some(image_node) = project_image
-            && image_matches(image)
+            && is_project_image(input, image)
         {
             map.link(image_node, index);
         }
     }
+}
+
+fn workload_node(workload: &Workload) -> Node {
+    let mut node = Node::new(
+        Layer::Runtime,
+        workload.name.to_string(),
+        format!(
+            "{} · {} · {}/{} ready",
+            workload.kind.resource(),
+            workload.namespace,
+            workload.ready,
+            workload.desired
+        ),
+        Target::Workload {
+            namespace: workload.namespace.to_string(),
+            resource: format!("{}/{}", workload.kind.resource(), workload.name),
+        },
+    );
+    if workload.desired > 0 && workload.ready == 0 {
+        node.flag("No replica is ready", true);
+    } else if workload.ready < workload.desired {
+        node.flag(
+            format!("{} of {} replicas ready", workload.ready, workload.desired),
+            false,
+        );
+    }
+    node
+}
+
+fn push_workloads(
+    map: &mut Map,
+    input: &Input,
+    cluster: Option<usize>,
+    project_image: Option<usize>,
+    deploy_jobs: &[usize],
+) {
     let network = input.network.clone().unwrap_or_default();
     let mut namespaces: Vec<Namespace> = Vec::new();
     for workload in &input.workloads {
@@ -1430,7 +1487,7 @@ pub fn build(input: Input) -> Map {
             .position(|namespace| namespace.name == workload.namespace.as_ref() as &str);
         let position = known.unwrap_or_else(|| {
             namespaces.push(Namespace::new(
-                &mut map,
+                map,
                 cluster,
                 workload.namespace.as_ref(),
                 &network,
@@ -1439,30 +1496,7 @@ pub fn build(input: Input) -> Map {
             namespaces.len() - 1
         });
         let namespace = &namespaces[position];
-        let mut node = Node::new(
-            Layer::Runtime,
-            workload.name.to_string(),
-            format!(
-                "{} · {} · {}/{} ready",
-                workload.kind.resource(),
-                workload.namespace,
-                workload.ready,
-                workload.desired
-            ),
-            Target::Workload {
-                namespace: workload.namespace.to_string(),
-                resource: format!("{}/{}", workload.kind.resource(), workload.name),
-            },
-        );
-        if workload.desired > 0 && workload.ready == 0 {
-            node.flag("No replica is ready", true);
-        } else if workload.ready < workload.desired {
-            node.flag(
-                format!("{} of {} replicas ready", workload.ready, workload.desired),
-                false,
-            );
-        }
-        let index = map.push_in(namespace.apps, node);
+        let index = map.push_in(namespace.apps, workload_node(workload));
         for (service, card) in &namespace.services {
             if network.services[*service].leads_to(workload) {
                 map.link(*card, index);
@@ -1473,20 +1507,28 @@ pub fn build(input: Input) -> Map {
                 map.link(index, *card);
             }
         }
-        if let Some(image) = &workload.image {
-            runtime_images.push(image.clone());
-            if let Some(image_node) = project_image
-                && image_matches(image)
-            {
-                map.link(image_node, index);
-            }
+        if let Some(image_node) = project_image
+            && workload
+                .image
+                .as_ref()
+                .is_some_and(|image| is_project_image(input, image))
+        {
+            map.link(image_node, index);
         }
-        if source.contains("kubectl") {
-            for job in &deploy_jobs {
-                map.link(*job, index);
-            }
+        for job in deploy_jobs {
+            map.link(*job, index);
         }
     }
+}
+
+fn push_releases(
+    map: &mut Map,
+    input: &Input,
+    cluster: Option<usize>,
+    project_image: Option<usize>,
+    charts: &[(&Chart, usize)],
+    deploy_jobs: &[usize],
+) {
     let helm = (!input.releases.is_empty())
         .then(|| map.zone(Layer::Runtime, "Helm releases", "", cluster));
     for Release {
@@ -1514,16 +1556,13 @@ pub fn build(input: Input) -> Map {
             Some(zone) => map.push_in(zone, node),
             None => map.push(node),
         };
-        runtime_images.push(chart.clone());
-        for (project_chart, node) in &chart_nodes {
+        for (project_chart, node) in charts {
             if is_release_of(chart, &project_chart.name) {
                 map.link(*node, index);
             }
         }
-        if source.contains("helm") {
-            for job in &deploy_jobs {
-                map.link(*job, index);
-            }
+        for job in deploy_jobs {
+            map.link(*job, index);
         }
         if let Some(image_node) = project_image
             && !input.chart_images.is_empty()
@@ -1531,14 +1570,26 @@ pub fn build(input: Input) -> Map {
             map.link(image_node, index);
         }
     }
+}
+
+fn push_missing_monitoring(map: &mut Map, input: &Input, zone: Option<usize>) {
     let runs_something = input
         .containers
         .iter()
         .any(|(_, state, _, _)| state == "running")
         || !input.workloads.is_empty()
         || !input.releases.is_empty();
-    let monitored = runtime_images
+    let monitored = input
+        .containers
         .iter()
+        .map(|(_, _, _, image)| image)
+        .chain(
+            input
+                .workloads
+                .iter()
+                .filter_map(|workload| workload.image.as_ref()),
+        )
+        .chain(input.releases.iter().map(|release| &release.chart))
         .chain(map.nodes.iter().map(|node| &node.title))
         .any(|text| {
             MONITORING
@@ -1546,9 +1597,7 @@ pub fn build(input: Input) -> Map {
                 .any(|tool| text.to_lowercase().contains(tool))
         });
     if runs_something && !monitored {
-        let zone = cluster
-            .or(computer)
-            .unwrap_or_else(|| map.zone(Layer::Runtime, "Runtime", "", None));
+        let zone = zone.unwrap_or_else(|| map.zone(Layer::Runtime, "Runtime", "", None));
         map.push_in(
             zone,
             Node::ghost(
@@ -1558,6 +1607,88 @@ pub fn build(input: Input) -> Map {
             ),
         );
     }
+}
+
+pub fn build(input: Input) -> Map {
+    let mut map = Map::default();
+    let source = input
+        .pipeline
+        .as_ref()
+        .map(|(pipeline, _)| pipeline.source.to_lowercase())
+        .unwrap_or_default();
+
+    // Code & CI: one card per job, ghosts for what the DevSecOps audit misses.
+    let mut build_jobs = Vec::new();
+    let mut deploy_jobs = Vec::new();
+    let ci = map.zone(Layer::Ci, "Pipeline", "step by step", None);
+    match &input.pipeline {
+        Some((pipeline, checks)) => {
+            (build_jobs, deploy_jobs) = push_pipeline(&mut map, ci, pipeline, checks);
+        }
+        None => {
+            map.push_in(
+                ci,
+                Node::ghost(
+                    Layer::Ci,
+                    "CI pipeline",
+                    "Nothing tests or builds the project on each push.",
+                ),
+            );
+        }
+    }
+    // The jobs that deploy with `tool`, as far as the text of the pipeline tells.
+    let deployed_with = |tool: &str| -> &[usize] {
+        if source.contains(tool) {
+            &deploy_jobs
+        } else {
+            &[]
+        }
+    };
+
+    let project_image = push_images(&mut map, &input, &build_jobs);
+    let charts = push_charts(&mut map, &input.charts);
+
+    let inventory = input.ansible.as_ref().map(|(inventory, _)| inventory);
+    let machines = match &input.terraform {
+        Some((resources, facts)) => push_terraform(&mut map, resources, facts, inventory),
+        None => Machines::default(),
+    };
+    if let Some((inventory, playbooks)) = &input.ansible {
+        let deploy_jobs = deployed_with("ansible");
+        push_ansible(&mut map, inventory, playbooks, machines, deploy_jobs);
+    } else if !machines.without_host.is_empty() {
+        let config = map.zone(Layer::Config, "Configuration", "", None);
+        map.push_in(
+            config,
+            Node::ghost(
+                Layer::Config,
+                "Configuration management",
+                "Terraform creates machines but nothing configures them in a repeatable way.",
+            ),
+        );
+    }
+
+    let computer = (!input.containers.is_empty())
+        .then(|| map.zone(Layer::Runtime, "This computer", "containers", None));
+    let cluster = (!input.workloads.is_empty() || !input.releases.is_empty())
+        .then(|| map.zone(Layer::Runtime, "Kubernetes", "current context", None));
+    push_containers(&mut map, &input, computer, project_image);
+    push_workloads(
+        &mut map,
+        &input,
+        cluster,
+        project_image,
+        deployed_with("kubectl"),
+    );
+    push_releases(
+        &mut map,
+        &input,
+        cluster,
+        project_image,
+        &charts,
+        deployed_with("helm"),
+    );
+    push_missing_monitoring(&mut map, &input, cluster.or(computer));
     map
 }
 
