@@ -113,7 +113,7 @@ fn session_instructions(project: &Entity<Project>, cx: &App) -> Option<String> {
     let helm_chart = snapshot
         .as_deref()
         .and_then(|snapshot| snapshot.helm.as_ref()?.as_ref().ok())
-        .is_some_and(|helm| helm.chart_in_project);
+        .is_some_and(|helm| !helm.charts.is_empty());
     let ci = if entries.iter().any(|entry| entry == ".gitlab-ci.yml") {
         Some("GitLab CI (.gitlab-ci.yml)")
     } else if root.join(".github/workflows").is_dir() {

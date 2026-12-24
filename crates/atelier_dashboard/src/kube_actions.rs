@@ -57,7 +57,7 @@ impl DashboardPanel {
         self.open_form(
             "Scale the workload",
             vec![Field {
-                label: "Replicas",
+                label: "Replicas".into(),
                 value: workload.desired.to_string(),
             }],
             move |values| {
@@ -93,11 +93,11 @@ impl DashboardPanel {
             "Set the image of a container",
             vec![
                 Field {
-                    label: "Container",
+                    label: "Container".into(),
                     value: workload.container.clone().unwrap_or_default(),
                 },
                 Field {
-                    label: "Image",
+                    label: "Image".into(),
                     value: workload.image.clone().unwrap_or_default(),
                 },
             ],
@@ -155,11 +155,11 @@ impl DashboardPanel {
             "Forward a port to this workload",
             vec![
                 Field {
-                    label: "Local port",
+                    label: "Local port".into(),
                     value: port.to_string(),
                 },
                 Field {
-                    label: "Workload port",
+                    label: "Workload port".into(),
                     value: port.to_string(),
                 },
             ],

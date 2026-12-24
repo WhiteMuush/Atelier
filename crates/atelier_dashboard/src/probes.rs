@@ -14,13 +14,6 @@ use crate::pipeline::Provider;
 // Cluster and CI commands can hang on an unreachable server; the dashboard must stay responsive.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
-const COMPOSE_FILES: [&str; 4] = [
-    "compose.yaml",
-    "compose.yml",
-    "docker-compose.yaml",
-    "docker-compose.yml",
-];
-
 /// `None` hides the section: the tool is missing or the project does not use it.
 pub type Probe<T> = Option<Result<T, SharedString>>;
 
@@ -39,7 +32,14 @@ pub struct Docker {
     /// `docker`, or `podman` when Docker is not installed.
     pub engine: &'static str,
     pub compose: bool,
+    /// `podman compose` only passes the command on to another program, which may be missing.
+    pub compose_installed: bool,
+    /// What the project describes, started or not.
+    pub files: crate::container_files::ContainerFiles,
+    /// Those of the project's Compose files, or all that run when it has none.
     pub containers: Vec<Container>,
+    /// The other containers of the computer.
+    pub others: Vec<Container>,
     pub images: Result<Vec<crate::docker::Image>, SharedString>,
 }
 
@@ -57,6 +57,58 @@ pub struct Container {
     pub status: String,
     #[serde(rename = "Image", default)]
     pub image: String,
+    /// Named volumes and folders of the host.
+    #[serde(rename = "Mounts", default, deserialize_with = "deserialize_names")]
+    pub mounts: Vec<String>,
+    #[serde(rename = "Networks", default, deserialize_with = "deserialize_names")]
+    pub networks: Vec<String>,
+    #[serde(rename = "Labels", default, deserialize_with = "deserialize_labels")]
+    pub labels: HashMap<String, String>,
+}
+
+// Docker joins them as `key=value,key=value`, Podman gives an object.
+fn deserialize_labels<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HashMap<String, String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Labels {
+        Joined(String),
+        Named(HashMap<String, String>),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Labels::deserialize(deserializer)? {
+        Labels::Joined(labels) => labels
+            .split(',')
+            .filter_map(|label| label.split_once('='))
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect(),
+        Labels::Named(labels) => labels,
+        Labels::Other(_) => HashMap::new(),
+    })
+}
+
+// Docker joins them with commas, Podman gives an array.
+fn deserialize_names<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Names {
+        Joined(String),
+        Many(Vec<String>),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Names::deserialize(deserializer)? {
+        Names::Joined(names) => names
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Names::Many(names) => names,
+        Names::Other(_) => Vec::new(),
+    })
 }
 
 // Podman lists every name of a container in an array; Docker gives one string.
@@ -77,6 +129,18 @@ impl Container {
     pub fn is_running(&self) -> bool {
         self.state == "running"
     }
+
+    pub fn compose_project(&self) -> Option<&str> {
+        self.labels
+            .get("com.docker.compose.project")
+            .map(String::as_str)
+    }
+
+    pub fn compose_service(&self) -> Option<&str> {
+        self.labels
+            .get("com.docker.compose.service")
+            .map(String::as_str)
+    }
 }
 
 pub struct Kubernetes {
@@ -86,6 +150,8 @@ pub struct Kubernetes {
     pub namespace: SharedString,
     /// Sorted by namespace, then name.
     pub workloads: Result<Vec<Workload>, SharedString>,
+    /// None when the cluster does not let it be listed.
+    pub network: Option<crate::kube_network::Network>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +186,10 @@ pub struct Workload {
     pub created: Option<String>,
     /// The Helm release that installed it.
     pub release: Option<String>,
+    /// Labels of its pods, which services select.
+    pub labels: std::collections::BTreeMap<String, String>,
+    /// Volume claims its pods mount, `<name>-*` for those a stateful set makes.
+    pub claims: Vec<String>,
 }
 
 impl Workload {
@@ -158,10 +228,13 @@ pub struct Ansible {
     pub inventory_arg: Option<String>,
     pub inventory: Result<crate::ansible::Inventory, SharedString>,
     pub playbooks: Vec<String>,
+    /// How the project itself runs them.
+    pub project: crate::ansible_project::Project,
 }
 
 pub struct Helm {
-    pub chart_in_project: bool,
+    /// The folders of the project's charts, relative to it.
+    pub charts: Vec<PathBuf>,
     pub releases: Result<Vec<HelmRelease>, SharedString>,
 }
 
@@ -250,7 +323,13 @@ pub async fn run_output(
     args: &[impl AsRef<OsStr>],
     timeout: Duration,
 ) -> Result<std::process::Output> {
-    let mut command = util::command::new_command(program);
+    // A program of the project, such as `.venv/bin/ansible`, is named from its root.
+    let path = if program.contains('/') {
+        cwd.join(program)
+    } else {
+        PathBuf::from(program)
+    };
+    let mut command = util::command::new_command(path);
     command
         .args(args)
         .current_dir(cwd)
@@ -377,6 +456,22 @@ pub fn kubeconfig_env(root: &Path) -> Option<(String, String)> {
     ))
 }
 
+/// How deep the charts of a project are searched.
+pub const CHART_DEPTH: usize = 4;
+
+/// The image repositories that the project's charts deploy, from their `values.yaml`.
+pub fn chart_images(root: &Path) -> Vec<String> {
+    chart_dirs(root, CHART_DEPTH)
+        .into_iter()
+        .filter_map(|dir| {
+            let text = std::fs::read_to_string(root.join(dir).join("values.yaml")).ok()?;
+            let values = serde_yaml::from_str::<serde_yaml::Value>(&text).ok()?;
+            let repository = values.get("image")?.get("repository")?.as_str()?;
+            (!repository.is_empty()).then(|| repository.to_string())
+        })
+        .collect()
+}
+
 /// The folders of the project's Helm charts, relative to `root` (empty for the root itself).
 pub fn chart_dirs(root: &Path, depth: usize) -> Vec<PathBuf> {
     // A chart's own `charts/` holds its dependencies, not charts of the project.
@@ -438,11 +533,8 @@ pub async fn snapshot(executor: BackgroundExecutor, root: PathBuf) -> Snapshot {
 }
 
 async fn probe_docker(executor: &BackgroundExecutor, root: &Path) -> Probe<Docker> {
-    let compose = COMPOSE_FILES.iter().any(|file| root.join(file).is_file());
-    let dockerfile = ["Dockerfile", "Containerfile"]
-        .iter()
-        .any(|file| root.join(file).is_file());
-    if !(compose || dockerfile) {
+    let files = crate::container_files::find(root);
+    if files.composes.is_empty() && files.images.is_empty() {
         return None;
     }
     let Some(engine) = ["docker", "podman"]
@@ -453,64 +545,45 @@ async fn probe_docker(executor: &BackgroundExecutor, root: &Path) -> Probe<Docke
             "Install Docker or Podman to manage the containers".into()
         ));
     };
-    let containers = async {
-        match (engine, compose) {
-            ("docker", true) => {
-                run(
-                    executor,
-                    root,
-                    engine,
-                    &["compose", "ps", "--all", "--format", "json"],
-                )
-                .await
-            }
-            // `podman compose ps` depends on the installed provider; the project label is stable.
-            (_, true) => {
-                let filter = format!("label=com.docker.compose.project={}", compose_project(root));
-                run(
-                    executor,
-                    root,
-                    engine,
-                    &[
-                        "ps",
-                        "--all",
-                        "--filter",
-                        filter.as_str(),
-                        "--format",
-                        "json",
-                    ],
-                )
-                .await
-            }
-            (_, false) => run(executor, root, engine, &["ps", "--format", "json"]).await,
-        }
-    };
+    let containers = run(
+        executor,
+        root,
+        engine,
+        &["ps", "--all", "--no-trunc", "--format", "json"],
+    );
     let images = run(executor, root, engine, &["images", "--format", "json"]);
     let (containers, images) = futures::join!(containers, images);
     let images = images
         .and_then(|output| crate::docker::parse_images(&output, chrono::Utc::now()))
         .map_err(to_shared);
+    let compose = !files.composes.is_empty();
+    let compose_installed =
+        engine == "docker" || installed("podman-compose") || installed("docker-compose");
     Some(
         containers
             .and_then(|output| parse_containers(&output))
-            .map(|containers| Docker {
-                engine,
-                compose,
-                containers,
-                images,
+            .map(|containers| {
+                let (containers, others) = containers.into_iter().partition(|container| {
+                    if !compose {
+                        return container.is_running();
+                    }
+                    files
+                        .composes
+                        .iter()
+                        .any(|file| container.compose_project() == Some(file.project.as_str()))
+                });
+                Docker {
+                    engine,
+                    compose,
+                    compose_installed,
+                    files,
+                    containers,
+                    others,
+                    images,
+                }
             })
             .map_err(to_shared),
     )
-}
-
-/// Compose's default project name: the folder name, lowercased, without special characters.
-fn compose_project(root: &Path) -> String {
-    root.file_name()
-        .map(|name| name.to_string_lossy().to_lowercase())
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect()
 }
 
 // Compose prints a JSON array before v2.21 and one object per line since.
@@ -561,15 +634,17 @@ async fn probe_kubernetes(executor: &BackgroundExecutor, root: &Path) -> Probe<K
                 .collect()
         })
         .unwrap_or_default();
-    let workloads = list_workloads(executor, root, &context, &config)
-        .await
-        .map_err(|error| {
-            let message = format!("{error:#}");
-            match unreachable_hint(&context, &message) {
-                Some(hint) => SharedString::from(format!("{message}. {hint}")),
-                None => SharedString::from(message),
-            }
-        });
+    let (workloads, network) = futures::join!(
+        list_workloads(executor, root, &context, &config),
+        list_network(executor, root, &context, &config),
+    );
+    let workloads = workloads.map_err(|error| {
+        let message = format!("{error:#}");
+        match unreachable_hint(&context, &message) {
+            Some(hint) => SharedString::from(format!("{message}. {hint}")),
+            None => SharedString::from(message),
+        }
+    });
     let namespace = config
         .namespace
         .clone()
@@ -579,7 +654,34 @@ async fn probe_kubernetes(executor: &BackgroundExecutor, root: &Path) -> Probe<K
         contexts,
         namespace: namespace.into(),
         workloads,
+        network,
     }))
+}
+
+/// The map only draws less without it, so an error is not worth a message.
+async fn list_network(
+    executor: &BackgroundExecutor,
+    root: &Path,
+    context: &str,
+    config: &ContextConfig,
+) -> Option<crate::kube_network::Network> {
+    let namespace = config.namespace.as_deref().unwrap_or("default");
+    for scope in [
+        vec!["--all-namespaces"],
+        // Listing the whole cluster may be forbidden.
+        vec!["--namespace", namespace],
+    ] {
+        let mut args = vec!["--context", context, "--request-timeout=5s", "get"];
+        args.push(crate::kube_network::KINDS);
+        args.extend(scope);
+        args.extend(["--output", "json"]);
+        match run(executor, root, "kubectl", &args).await {
+            Ok(output) => return crate::kube_network::parse(&output).ok(),
+            Err(error) if is_forbidden(&format!("{error:#}")) => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// At most two requests to the cluster, however many namespaces it has.
@@ -753,13 +855,18 @@ fn parse_workloads(output: &str) -> Result<Vec<Workload>> {
         annotations: Option<HashMap<String, String>>,
     }
     #[derive(Deserialize, Default)]
+    #[serde(rename_all = "camelCase")]
     struct Spec {
         replicas: Option<u32>,
         #[serde(default)]
         template: Template,
+        #[serde(default)]
+        volume_claim_templates: Vec<serde_json::Value>,
     }
     #[derive(Deserialize, Default)]
     struct Template {
+        #[serde(default)]
+        metadata: serde_json::Value,
         #[serde(default)]
         spec: PodSpec,
     }
@@ -767,6 +874,8 @@ fn parse_workloads(output: &str) -> Result<Vec<Workload>> {
     struct PodSpec {
         #[serde(default)]
         containers: Vec<ContainerSpec>,
+        #[serde(default)]
+        volumes: Vec<serde_json::Value>,
     }
     #[derive(Deserialize, Default)]
     struct ContainerSpec {
@@ -798,8 +907,27 @@ fn parse_workloads(output: &str) -> Result<Vec<Workload>> {
                 "StatefulSet" => WorkloadKind::StatefulSet,
                 _ => return None,
             };
+            let named = |value: &serde_json::Value, pointer: &str| {
+                Some(value.pointer(pointer)?.as_str()?.to_string())
+            };
+            let mounted = item
+                .spec
+                .template
+                .spec
+                .volumes
+                .iter()
+                .filter_map(|volume| named(volume, "/persistentVolumeClaim/claimName"));
+            let made = item
+                .spec
+                .volume_claim_templates
+                .iter()
+                .filter_map(|template| named(template, "/metadata/name"))
+                .map(|template| format!("{template}-{}-*", item.metadata.name));
+            let claims = mounted.chain(made).collect();
             Some(Workload {
                 kind,
+                labels: crate::kube_network::string_map(item.spec.template.metadata.get("labels")),
+                claims,
                 namespace: item.metadata.namespace.into(),
                 name: item.metadata.name.into(),
                 ready: item.status.ready_replicas.unwrap_or(0),
@@ -881,54 +1009,89 @@ async fn probe_ansible(executor: &BackgroundExecutor, root: &Path) -> Probe<Ansi
     if !crate::ansible::is_ansible_project(root) {
         return None;
     }
-    if !installed("ansible-inventory") {
+    let program = crate::ansible_project::program(root, "ansible-inventory");
+    if !root.join(&program).is_file() && !installed(&program) {
         return Some(Err("Ansible is not installed".into()));
     }
     let inventory_arg = crate::ansible::inventory_arg(root);
-    let inventory = run(
-        executor,
-        root,
-        "ansible-inventory",
-        &crate::ansible::inventory_args(inventory_arg.as_deref()),
-    )
-    .await
-    .and_then(|output| crate::ansible::parse_inventory(&output))
-    .map_err(to_shared);
+    let playbooks = crate::ansible::find_playbooks(root);
+    let (inventory, collections) = futures::join!(
+        ansible_inventory(executor, root, &program, inventory_arg.as_deref()),
+        ansible_collections(executor, root),
+    );
+    let project = crate::ansible_project::read(root, &playbooks, collections.as_deref());
     Some(Ok(Ansible {
         inventory_arg,
-        inventory,
-        playbooks: crate::ansible::find_playbooks(root),
+        inventory: inventory.map_err(to_shared),
+        playbooks,
+        project,
     }))
 }
 
+async fn ansible_inventory(
+    executor: &BackgroundExecutor,
+    root: &Path,
+    program: &str,
+    inventory: Option<&str>,
+) -> Result<crate::ansible::Inventory> {
+    let args = crate::ansible::inventory_args(inventory);
+    let output = match run(executor, root, program, &args).await {
+        // Encrypted variables need a password that nobody can type here. The hosts do not.
+        Err(error) if format!("{error:#}").to_lowercase().contains("vault") => {
+            let mut without_vars = vec![
+                "ANSIBLE_VARS_ENABLED=".to_string(),
+                // `env` runs in the project's folder, where a relative program is found.
+                program.to_string(),
+            ];
+            without_vars.extend(args);
+            run(executor, root, "env", &without_vars).await?
+        }
+        output => output?,
+    };
+    crate::ansible::parse_inventory(&output)
+}
+
+/// None when nothing is required, or when Ansible cannot tell.
+async fn ansible_collections(executor: &BackgroundExecutor, root: &Path) -> Option<String> {
+    if !crate::ansible_project::has_requirements(root) {
+        return None;
+    }
+    let program = crate::ansible_project::program(root, "ansible-galaxy");
+    let args = ["collection", "list", "--format", "json"];
+    run(executor, root, &program, &args).await.ok()
+}
+
 async fn probe_helm(executor: &BackgroundExecutor, root: &Path) -> Probe<Helm> {
-    let chart_in_project = root.join("Chart.yaml").is_file();
     if !installed("helm") {
         return None;
     }
-    let list = ["list", "--output", "json"];
+    let charts = chart_dirs(root, CHART_DEPTH);
+    // Releases live in the namespace they were installed in, rarely the one of the context.
     let all_namespaces = ["list", "--output", "json", "--all-namespaces"];
-    // A cluster of the project's own is all about it; a shared one is not, and often forbids it.
-    let releases = if project_kubeconfig(root).is_some() {
-        match run(executor, root, "helm", &all_namespaces).await {
-            Err(error) if is_forbidden(&format!("{error:#}")) => {
-                run(executor, root, "helm", &list).await
-            }
-            releases => releases,
+    let output = match run(executor, root, "helm", &all_namespaces).await {
+        Err(error) if is_forbidden(&format!("{error:#}")) => {
+            run(executor, root, "helm", &["list", "--output", "json"]).await
         }
-    } else {
-        run(executor, root, "helm", &list).await
+        output => output,
     };
-    let releases =
-        releases.and_then(|output| Ok(serde_json::from_str::<Vec<HelmRelease>>(&output)?));
+    let releases = output.and_then(|output| Ok(serde_json::from_str::<Vec<HelmRelease>>(&output)?));
     // Without a chart in the project, an unreachable cluster is noise, not information.
-    if !chart_in_project && releases.as_ref().map_or(true, Vec::is_empty) {
+    if charts.is_empty() && releases.as_ref().map_or(true, Vec::is_empty) {
         return None;
     }
     Some(Ok(Helm {
-        chart_in_project,
-        releases: releases.map_err(to_shared),
+        charts,
+        releases: releases.map_err(|error| helm_error(&format!("{error:#}")).into()),
     }))
+}
+
+/// Without a current context, helm tries a cluster on this computer that nobody started.
+fn helm_error(message: &str) -> String {
+    if message.contains("://localhost:8080") {
+        "No Kubernetes context is selected. Choose one: kubectl config use-context NAME".into()
+    } else {
+        message.into()
+    }
 }
 
 async fn probe_ci(executor: &BackgroundExecutor, root: &Path) -> Probe<Vec<CiRun>> {
@@ -996,10 +1159,6 @@ mod tests {
             r#"[{"Names":["demo-web-1"],"State":"running","Status":"Up","Image":"nginx"}]"#;
         let containers = parse_containers(output).expect("podman output is parsed");
         assert_eq!(containers[0].name, "demo-web-1");
-        assert_eq!(
-            compose_project(Path::new("/tmp/Atelier Demo!")),
-            "atelierdemo"
-        );
     }
 
     #[test]
@@ -1082,6 +1241,8 @@ mod tests {
     #[test]
     fn builds_kubectl_arguments_for_a_workload() {
         let workload = Workload {
+            labels: Default::default(),
+            claims: Vec::new(),
             kind: WorkloadKind::StatefulSet,
             namespace: "ossa-soc-misp".into(),
             name: "misp".into(),
@@ -1188,6 +1349,30 @@ mod tests {
             ]
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reads_the_images_of_charts_in_subfolders() {
+        let root = project(
+            "chart-images",
+            &[
+                ("chart/Chart.yaml", "name: shop"),
+                ("chart/values.yaml", "image:\n  repository: acme/shop\n"),
+                ("deploy/api/Chart.yaml", "name: api"),
+                ("deploy/api/values.yaml", "image:\n  repository: \"\"\n"),
+            ],
+        );
+        assert_eq!(chart_images(&root), ["acme/shop"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn says_when_no_context_is_selected() {
+        let unreachable = "Error: kubernetes cluster unreachable: Get \"http://localhost:8080/version\": dial tcp [::1]:8080: connect: connection refused";
+        assert!(helm_error(unreachable).starts_with("No Kubernetes context"));
+        let other =
+            "Error: Kubernetes cluster unreachable: Get \"https://127.0.0.1:44259/version\"";
+        assert_eq!(helm_error(other), other);
     }
 
     #[test]

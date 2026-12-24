@@ -18,6 +18,24 @@ check_build() {
     for bin in atelier cli; do
         [[ -x "${RELEASE_DIR}/${bin}" ]] || { printf 'missing %s, run: just build\n' "${RELEASE_DIR}/${bin}" >&2; exit 1; }
     done
+    [[ -s "${REPO_DIR}/assets/licenses.md" ]] || { printf 'missing assets/licenses.md, run: just licenses\n' >&2; exit 1; }
+}
+
+# The GPL and the licenses of the libraries ask for their text to come with the program.
+install_licenses() {
+    local dest="${APP_DIR}/share/atelier/licenses" font webrtc
+    # The build of webrtc-sys downloads this file with the library: cargo-about does not know it.
+    # Cargo names the folder webrtc-sys-HASH or webrtc-sys/HASH, depending on its version.
+    webrtc="$(find "${RELEASE_DIR}/build" -path '*/webrtc-sys*/LICENSE.md' -print -quit)"
+    [[ -n "${webrtc}" ]] || { printf 'the license of WebRTC is not in %s/build\n' "${RELEASE_DIR}" >&2; exit 1; }
+    rm -rf "${dest}"
+    mkdir -p "${dest}"
+    install -m 644 "${REPO_DIR}/LICENSE-GPL" "${REPO_DIR}/LICENSE-APACHE" "${REPO_DIR}/atelier/NOTICE" "${dest}/"
+    install -m 644 "${REPO_DIR}/assets/licenses.md" "${dest}/THIRD-PARTY.md"
+    install -m 644 "${webrtc}" "${dest}/WEBRTC.md"
+    for font in ibm-plex-sans/license.txt lilex/OFL.txt; do
+        install -D -m 644 "${REPO_DIR}/assets/fonts/${font}" "${dest}/fonts/${font}"
+    done
 }
 
 install_bundle() {
@@ -29,8 +47,9 @@ install_bundle() {
     install -m 644 "${REPO_DIR}/atelier/assets/icon-1024.png" "${APP_DIR}/share/icons/hicolor/1024x1024/apps/atelier.png"
     rm -rf "${APP_DIR}/share/atelier/skills"
     mkdir -p "${APP_DIR}/share/atelier"
-    cp -r "${REPO_DIR}/atelier/skills" "${APP_DIR}/share/atelier/skills"
+    cp -R "${REPO_DIR}/atelier/skills" "${APP_DIR}/share/atelier/skills"
     install -m 644 "${REPO_DIR}/atelier/build/atelier.desktop.in" "${APP_DIR}/share/atelier/atelier.desktop.in"
+    install_licenses
     printf '%s\n' "${VERSION}" > "${APP_DIR}/share/atelier/version"
 }
 

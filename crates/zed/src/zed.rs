@@ -232,10 +232,18 @@ pub fn init(cx: &mut App) {
     }
 
     cx.on_action(|_: &zed_actions::OpenLicenses, cx| {
+        // The file is generated for releases: a build made without it must not crash here.
+        let licenses = if Assets::get("licenses.md").is_some() {
+            asset_str::<Assets>("licenses.md")
+        } else {
+            Cow::Borrowed(
+                "This build has no list of licenses. Run `script/generate-licenses`, then build again.",
+            )
+        };
         with_active_or_new_workspace(cx, |workspace, window, cx| {
             open_bundled_file(
                 workspace,
-                asset_str::<Assets>("licenses.md"),
+                licenses,
                 "Open Source License Attribution",
                 "Markdown",
                 window,
@@ -5241,7 +5249,14 @@ mod tests {
             window.draw(cx).clear(cx);
         });
 
-        // mouse_wheel_zoom is disabled by default — zoom should not work.
+        // With mouse_wheel_zoom disabled, zoom should not work.
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.mouse_wheel_zoom = Some(false);
+                });
+            });
+        });
         let initial_font_size =
             cx.update(|_, cx| ThemeSettings::get_global(cx).buffer_font_size(cx).as_f32());
 

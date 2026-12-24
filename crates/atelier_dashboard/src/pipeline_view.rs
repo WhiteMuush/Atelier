@@ -20,7 +20,7 @@ use crate::{
     live::{self, LiveRun, LiveStatus},
     log_view,
     pan::{self, Pan},
-    pipeline::{self, Check, Pipeline, Role},
+    pipeline::{self, Check, Job, Pipeline, Role},
     probes, skills,
 };
 
@@ -52,6 +52,39 @@ enum CardState {
 struct Ghost {
     column: usize,
     label: &'static str,
+}
+
+/// Where the diagram is in its animation, for one frame.
+struct Clock {
+    /// The states come from the last real run, not from the simulation.
+    live: bool,
+    /// Seconds since the simulation last started over.
+    time: f32,
+    /// The column of each job.
+    column_of: Vec<usize>,
+}
+
+impl Clock {
+    fn simulated(&self, column: usize) -> CardState {
+        let start = column as f32 * STEP;
+        if self.time < start {
+            CardState::Waiting
+        } else if self.time < start + STEP {
+            CardState::Running
+        } else {
+            CardState::Done
+        }
+    }
+}
+
+struct Edge {
+    start: Point<Pixels>,
+    end: Point<Pixels>,
+    /// It leads to or from the job under the mouse.
+    highlighted: bool,
+    /// How far its particle is, from 0 to 1.
+    progress: Option<f32>,
+    color: Hsla,
 }
 
 pub struct PipelineModal {
@@ -433,128 +466,12 @@ impl PipelineModal {
     ) -> AnyElement {
         let (positions, ghost_positions, width, height) = self.positions(pipeline);
         let zoom = self.zoom;
-        let columns = pipeline.layout.len();
-        let column_of: Vec<usize> = {
-            let mut column_of = vec![0; pipeline.jobs.len()];
-            for (column, indices) in pipeline.layout.iter().enumerate() {
-                for &index in indices {
-                    column_of[index] = column;
-                }
-            }
-            column_of
-        };
-        let cycle = columns as f32 * STEP + PAUSE;
-        let time = self.elapsed() % cycle;
-        let live = self.mode == Mode::Live && self.live_run.is_some();
-        let sim_state = |column: usize| {
-            let start = column as f32 * STEP;
-            if time < start {
-                CardState::Waiting
-            } else if time < start + STEP {
-                CardState::Running
-            } else {
-                CardState::Done
-            }
-        };
-        let state = |column: usize| {
-            if live {
-                self.column_state(pipeline, column)
-            } else {
-                sim_state(column)
-            }
-        };
+        let clock = self.clock(pipeline);
         if self.paused_at.is_none() {
             window.request_animation_frame();
         }
 
-        let colors = cx.theme().colors();
-        let status = cx.theme().status();
-        let edge_color = colors.border;
-        let highlight = status.info;
-        let particle = status.info;
-        let edges: Vec<(Point<Pixels>, Point<Pixels>, bool, Option<f32>, Hsla)> = pipeline
-            .edges
-            .iter()
-            .enumerate()
-            .map(|(edge_index, &(from, to))| {
-                let start =
-                    positions[from] + point(px(CARD_WIDTH * zoom), px(CARD_HEIGHT * zoom / 2.));
-                let end = positions[to] + point(px(0.), px(CARD_HEIGHT * zoom / 2.));
-                let highlighted = self
-                    .hovered
-                    .is_some_and(|hovered| hovered == from || hovered == to);
-                let failed = live
-                    && [from, to].iter().any(|&index| {
-                        self.live_status(&pipeline.jobs[index].name) == Some(LiveStatus::Failed)
-                    });
-                let color = if failed { status.error } else { edge_color };
-                // In the simulation, particles travel from the end of the source's run
-                // to the start of the target's. Live, they stream toward running jobs.
-                let progress = if live {
-                    (self.live_status(&pipeline.jobs[to].name) == Some(LiveStatus::Running)).then(
-                        || {
-                            let period = 2.2;
-                            let offset = (edge_index % 3) as f32 * (period / 3.);
-                            // Particles speed up out of a job and slow down into the next.
-                            crate::motion::ease_in_out_sine(
-                                ((self.elapsed() + offset) % period) / period,
-                            )
-                        },
-                    )
-                } else {
-                    let leave = (column_of[from] as f32 + 0.7) * STEP;
-                    let arrive = (column_of[to] as f32 + 0.05) * STEP;
-                    (time >= leave && time <= arrive && arrive > leave)
-                        .then(|| crate::motion::ease_in_out_sine((time - leave) / (arrive - leave)))
-                };
-                (start, end, highlighted, progress, color)
-            })
-            .collect();
-
-        let edges_layer = canvas(
-            move |_, _, _| (),
-            move |bounds: Bounds<Pixels>, _, window, _| {
-                let origin = bounds.origin;
-                for (start, end, highlighted, progress, color) in &edges {
-                    let (start, end) = (*start + origin, *end + origin);
-                    let bend = px(COLUMN_GAP * zoom * 0.55);
-                    let (control_a, control_b) =
-                        (start + point(bend, px(0.)), end - point(bend, px(0.)));
-                    let mut builder =
-                        PathBuilder::stroke(px(if *highlighted { 2.5 } else { 1.5 } * zoom));
-                    builder.move_to(start);
-                    builder.cubic_bezier_to(end, control_a, control_b);
-                    if let Ok(path) = builder.build() {
-                        window.paint_path(path, if *highlighted { highlight } else { *color });
-                    }
-                    if let Some(progress) = progress {
-                        for (trail, alpha) in [(0., 1.), (0.06, 0.6), (0.12, 0.3)] {
-                            let t = (progress - trail).clamp(0., 1.);
-                            let at = bezier(start, control_a, control_b, end, t);
-                            let radius = px((4.5 - trail * 15.) * zoom);
-                            let dot = Bounds::new(
-                                at - point(radius, radius),
-                                size(radius * 2., radius * 2.),
-                            );
-                            let color: Hsla = particle.opacity(alpha);
-                            window.paint_quad(quad(
-                                dot,
-                                radius,
-                                color,
-                                px(0.),
-                                color,
-                                Default::default(),
-                            ));
-                        }
-                    }
-                }
-            },
-        )
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full();
-
+        let edges = self.edges(pipeline, &positions, &clock, cx);
         let titles = pipeline.columns.iter().enumerate().map(|(column, title)| {
             div()
                 .absolute()
@@ -566,7 +483,7 @@ impl PipelineModal {
                 .child(
                     Label::new(title.to_uppercase())
                         .size(LabelSize::XSmall)
-                        .color(match state(column) {
+                        .color(match self.column_state_at(pipeline, &clock, column) {
                             CardState::Waiting => Color::Muted,
                             CardState::Running => Color::Accent,
                             CardState::Done => Color::Success,
@@ -576,153 +493,18 @@ impl PipelineModal {
         });
 
         let cards = pipeline.jobs.iter().enumerate().map(|(index, job)| {
-            let card_state = if live {
+            let card_state = if clock.live {
                 self.card_state(pipeline, index)
             } else {
-                state(column_of[index])
+                clock.simulated(clock.column_of[index])
             };
-            let production = job
-                .environment
-                .as_deref()
-                .is_some_and(crate::production::is_production);
-            let pulse = (self.elapsed() * 4.).sin() * 0.5 + 0.5;
-            let border = match card_state {
-                CardState::Waiting => colors.border,
-                CardState::Running => status.info.opacity(0.5 + pulse * 0.5),
-                CardState::Done => status.success.opacity(0.6),
-                CardState::Failed => status.error,
-            };
-            let hovered = self.hovered == Some(index);
-            div()
-                .id(("pipeline-job", index))
-                .absolute()
-                .left(positions[index].x)
-                .top(positions[index].y)
-                .w(px(CARD_WIDTH * zoom))
-                .h(px(CARD_HEIGHT * zoom))
-                .p_3()
-                .overflow_hidden()
-                .rounded_lg()
-                .border_1()
-                .border_color(border)
-                .bg(if hovered {
-                    colors.element_hover
-                } else {
-                    colors.elevated_surface_background
-                })
-                .when(card_state == CardState::Waiting, |card| card.opacity(0.65))
-                .cursor_pointer()
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    this.hovered = if *hovered {
-                        Some(index)
-                    } else {
-                        this.hovered.filter(|&h| h != index)
-                    };
-                    cx.notify();
-                }))
-                .on_click(cx.listener(move |this, _, window, cx| this.open_job(index, window, cx)))
-                .tooltip(Tooltip::text(if self.live_url(&job.name).is_some() {
-                    "Open this job's log in Atelier"
-                } else {
-                    "Open this job in the file"
-                }))
-                .child(
-                    v_flex()
-                        .gap_0p5()
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .child(Icon::new(role_icon(job.role)).size(IconSize::Small).color(
-                                    match card_state {
-                                        CardState::Done => Color::Success,
-                                        CardState::Running => Color::Accent,
-                                        CardState::Waiting => Color::Muted,
-                                        CardState::Failed => Color::Error,
-                                    },
-                                ))
-                                .when_some(
-                                    job.tool().and_then(|tool| tool.logo(None)),
-                                    |row, logo| {
-                                        row.child(
-                                            Icon::from_path(logo)
-                                                .size(IconSize::Small)
-                                                .color(Color::Muted),
-                                        )
-                                    },
-                                )
-                                .child(
-                                    Label::new(job.name.clone())
-                                        .size(LabelSize::Small)
-                                        .truncate(),
-                                )
-                                .when(job.manual, |row| {
-                                    row.child(
-                                        Icon::new(IconName::Lock)
-                                            .size(IconSize::XSmall)
-                                            .color(Color::Warning),
-                                    )
-                                }),
-                        )
-                        .when_some(self.live_status(&job.name), |card, status| {
-                            card.child(Label::new(status.label()).size(LabelSize::XSmall).color(
-                                match status {
-                                    LiveStatus::Running => Color::Accent,
-                                    LiveStatus::Failed => Color::Error,
-                                    _ => Color::Muted,
-                                },
-                            ))
-                        })
-                        .children(job.image.clone().map(|image| {
-                            Label::new(image)
-                                .size(LabelSize::XSmall)
-                                .color(Color::Muted)
-                                .truncate()
-                        }))
-                        .children(job.environment.clone().map(|environment| {
-                            Label::new(format!("→ {environment}"))
-                                .size(LabelSize::XSmall)
-                                .color(if production {
-                                    Color::Error
-                                } else {
-                                    Color::Muted
-                                })
-                                .truncate()
-                        })),
-                )
+            self.render_job(index, job, card_state, positions[index], cx)
         });
-
         let ghosts = self
             .ghosts
             .iter()
             .zip(ghost_positions)
-            .map(|(ghost, position)| {
-                div()
-                    .absolute()
-                    .left(position.x)
-                    .top(position.y)
-                    .w(px(CARD_WIDTH * zoom))
-                    .h(px(CARD_HEIGHT * zoom))
-                    .p_3()
-                    .overflow_hidden()
-                    .rounded_lg()
-                    .border_1()
-                    .border_dashed()
-                    .border_color(status.warning.opacity(0.7))
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .child(
-                                Label::new("Missing")
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Warning),
-                            )
-                            .child(
-                                Label::new(ghost.label)
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted),
-                            ),
-                    )
-            });
+            .map(|(ghost, position)| self.render_ghost(ghost, position, cx));
 
         div()
             .id("pipeline-diagram")
@@ -773,7 +555,7 @@ impl PipelineModal {
                     .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                         this.zoom_with_wheel(event, cx)
                     }))
-                    .child(edges_layer)
+                    .child(self.render_edges(edges, cx))
                     .child(
                         // Text, icons and paddings are in rems: scaling them follows the cards.
                         WithRemSize::new(window.rem_size() * zoom)
@@ -784,6 +566,290 @@ impl PipelineModal {
                             .children(titles)
                             .children(cards)
                             .children(ghosts),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn clock(&self, pipeline: &Pipeline) -> Clock {
+        let mut column_of = vec![0; pipeline.jobs.len()];
+        for (column, indices) in pipeline.layout.iter().enumerate() {
+            for &index in indices {
+                column_of[index] = column;
+            }
+        }
+        let cycle = pipeline.layout.len() as f32 * STEP + PAUSE;
+        Clock {
+            live: self.mode == Mode::Live && self.live_run.is_some(),
+            time: self.elapsed() % cycle,
+            column_of,
+        }
+    }
+
+    fn column_state_at(&self, pipeline: &Pipeline, clock: &Clock, column: usize) -> CardState {
+        if clock.live {
+            self.column_state(pipeline, column)
+        } else {
+            clock.simulated(column)
+        }
+    }
+
+    fn edges(
+        &self,
+        pipeline: &Pipeline,
+        positions: &[Point<Pixels>],
+        clock: &Clock,
+        cx: &App,
+    ) -> Vec<Edge> {
+        let zoom = self.zoom;
+        let status = cx.theme().status();
+        let edge_color = cx.theme().colors().border;
+        pipeline
+            .edges
+            .iter()
+            .enumerate()
+            .map(|(edge_index, &(from, to))| {
+                let start =
+                    positions[from] + point(px(CARD_WIDTH * zoom), px(CARD_HEIGHT * zoom / 2.));
+                let end = positions[to] + point(px(0.), px(CARD_HEIGHT * zoom / 2.));
+                let highlighted = self
+                    .hovered
+                    .is_some_and(|hovered| hovered == from || hovered == to);
+                let failed = clock.live
+                    && [from, to].iter().any(|&index| {
+                        self.live_status(&pipeline.jobs[index].name) == Some(LiveStatus::Failed)
+                    });
+                let color = if failed { status.error } else { edge_color };
+                // In the simulation, particles travel from the end of the source's run
+                // to the start of the target's. Live, they stream toward running jobs.
+                let progress = if clock.live {
+                    (self.live_status(&pipeline.jobs[to].name) == Some(LiveStatus::Running)).then(
+                        || {
+                            let period = 2.2;
+                            let offset = (edge_index % 3) as f32 * (period / 3.);
+                            // Particles speed up out of a job and slow down into the next.
+                            crate::motion::ease_in_out_sine(
+                                ((self.elapsed() + offset) % period) / period,
+                            )
+                        },
+                    )
+                } else {
+                    let leave = (clock.column_of[from] as f32 + 0.7) * STEP;
+                    let arrive = (clock.column_of[to] as f32 + 0.05) * STEP;
+                    (clock.time >= leave && clock.time <= arrive && arrive > leave).then(|| {
+                        crate::motion::ease_in_out_sine((clock.time - leave) / (arrive - leave))
+                    })
+                };
+                Edge {
+                    start,
+                    end,
+                    highlighted,
+                    progress,
+                    color,
+                }
+            })
+            .collect()
+    }
+
+    fn render_edges(&self, edges: Vec<Edge>, cx: &App) -> AnyElement {
+        let zoom = self.zoom;
+        let highlight = cx.theme().status().info;
+        canvas(
+            move |_, _, _| (),
+            move |bounds: Bounds<Pixels>, _, window, _| {
+                let origin = bounds.origin;
+                for edge in &edges {
+                    let (start, end) = (edge.start + origin, edge.end + origin);
+                    let bend = px(COLUMN_GAP * zoom * 0.55);
+                    let (control_a, control_b) =
+                        (start + point(bend, px(0.)), end - point(bend, px(0.)));
+                    let mut builder =
+                        PathBuilder::stroke(px(if edge.highlighted { 2.5 } else { 1.5 } * zoom));
+                    builder.move_to(start);
+                    builder.cubic_bezier_to(end, control_a, control_b);
+                    if let Ok(path) = builder.build() {
+                        window.paint_path(
+                            path,
+                            if edge.highlighted {
+                                highlight
+                            } else {
+                                edge.color
+                            },
+                        );
+                    }
+                    if let Some(progress) = edge.progress {
+                        for (trail, alpha) in [(0., 1.), (0.06, 0.6), (0.12, 0.3)] {
+                            let t = (progress - trail).clamp(0., 1.);
+                            let at = bezier(start, control_a, control_b, end, t);
+                            let radius = px((4.5 - trail * 15.) * zoom);
+                            let dot = Bounds::new(
+                                at - point(radius, radius),
+                                size(radius * 2., radius * 2.),
+                            );
+                            let color: Hsla = highlight.opacity(alpha);
+                            window.paint_quad(quad(
+                                dot,
+                                radius,
+                                color,
+                                px(0.),
+                                color,
+                                Default::default(),
+                            ));
+                        }
+                    }
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+
+    fn render_job(
+        &self,
+        index: usize,
+        job: &Job,
+        card_state: CardState,
+        position: Point<Pixels>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors();
+        let status = cx.theme().status();
+        let production = job
+            .environment
+            .as_deref()
+            .is_some_and(crate::production::is_production);
+        let pulse = (self.elapsed() * 4.).sin() * 0.5 + 0.5;
+        let border = match card_state {
+            CardState::Waiting => colors.border,
+            CardState::Running => status.info.opacity(0.5 + pulse * 0.5),
+            CardState::Done => status.success.opacity(0.6),
+            CardState::Failed => status.error,
+        };
+        let hovered = self.hovered == Some(index);
+        div()
+            .id(("pipeline-job", index))
+            .absolute()
+            .left(position.x)
+            .top(position.y)
+            .w(px(CARD_WIDTH * self.zoom))
+            .h(px(CARD_HEIGHT * self.zoom))
+            .p_3()
+            .overflow_hidden()
+            .rounded_lg()
+            .border_1()
+            .border_color(border)
+            .bg(if hovered {
+                colors.element_hover
+            } else {
+                colors.elevated_surface_background
+            })
+            .when(card_state == CardState::Waiting, |card| card.opacity(0.65))
+            .cursor_pointer()
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                this.hovered = if *hovered {
+                    Some(index)
+                } else {
+                    this.hovered.filter(|&h| h != index)
+                };
+                cx.notify();
+            }))
+            .on_click(cx.listener(move |this, _, window, cx| this.open_job(index, window, cx)))
+            .tooltip(Tooltip::text(if self.live_url(&job.name).is_some() {
+                "Open this job's log in Atelier"
+            } else {
+                "Open this job in the file"
+            }))
+            .child(
+                v_flex()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(Icon::new(role_icon(job.role)).size(IconSize::Small).color(
+                                match card_state {
+                                    CardState::Done => Color::Success,
+                                    CardState::Running => Color::Accent,
+                                    CardState::Waiting => Color::Muted,
+                                    CardState::Failed => Color::Error,
+                                },
+                            ))
+                            .when_some(job.tool().and_then(|tool| tool.logo(None)), |row, logo| {
+                                row.child(
+                                    Icon::from_path(logo)
+                                        .size(IconSize::Small)
+                                        .color(Color::Muted),
+                                )
+                            })
+                            .child(
+                                Label::new(job.name.clone())
+                                    .size(LabelSize::Small)
+                                    .truncate(),
+                            )
+                            .when(job.manual, |row| {
+                                row.child(
+                                    Icon::new(IconName::Lock)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Warning),
+                                )
+                            }),
+                    )
+                    .when_some(self.live_status(&job.name), |card, status| {
+                        card.child(Label::new(status.label()).size(LabelSize::XSmall).color(
+                            match status {
+                                LiveStatus::Running => Color::Accent,
+                                LiveStatus::Failed => Color::Error,
+                                _ => Color::Muted,
+                            },
+                        ))
+                    })
+                    .children(job.image.clone().map(|image| {
+                        Label::new(image)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted)
+                            .truncate()
+                    }))
+                    .children(job.environment.clone().map(|environment| {
+                        Label::new(format!("→ {environment}"))
+                            .size(LabelSize::XSmall)
+                            .color(if production {
+                                Color::Error
+                            } else {
+                                Color::Muted
+                            })
+                            .truncate()
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_ghost(&self, ghost: &Ghost, position: Point<Pixels>, cx: &App) -> AnyElement {
+        div()
+            .absolute()
+            .left(position.x)
+            .top(position.y)
+            .w(px(CARD_WIDTH * self.zoom))
+            .h(px(CARD_HEIGHT * self.zoom))
+            .p_3()
+            .overflow_hidden()
+            .rounded_lg()
+            .border_1()
+            .border_dashed()
+            .border_color(cx.theme().status().warning.opacity(0.7))
+            .child(
+                v_flex()
+                    .gap_0p5()
+                    .child(
+                        Label::new("Missing")
+                            .size(LabelSize::XSmall)
+                            .color(Color::Warning),
+                    )
+                    .child(
+                        Label::new(ghost.label)
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
                     ),
             )
             .into_any_element()
@@ -977,24 +1043,15 @@ pub(crate) fn bezier(
     point(mix(a.x, b.x, c.x, d.x), mix(a.y, b.y, c.y, d.y))
 }
 
-impl Render for PipelineModal {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.loaded_at.elapsed() >= RELOAD_EVERY {
-            self.reload();
-        }
-        if self.live_fetched_at.elapsed() >= LIVE_RELOAD_EVERY
-            && matches!(self.pipeline, Some(Ok(_)))
-        {
-            self.fetch_live(cx);
-        }
-        let viewport = window.viewport_size();
-        let playing = self.paused_at.is_none();
-        let live_run = match (&self.mode, &self.live_run) {
-            (Mode::Live, Some(run)) => Some(run.clone()),
-            _ => None,
-        };
-        let subtitle = match &self.pipeline {
-            Some(Ok(pipeline)) => match &live_run {
+impl PipelineModal {
+    /// The run on screen, when the diagram shows real runs.
+    fn shown_run(&self) -> Option<&LiveRun> {
+        self.live_run.as_ref().filter(|_| self.mode == Mode::Live)
+    }
+
+    fn subtitle(&self) -> String {
+        match &self.pipeline {
+            Some(Ok(pipeline)) => match self.shown_run() {
                 Some(run) => format!(
                     "{} · run {} · commit {}",
                     pipeline.provider.label(),
@@ -1010,19 +1067,17 @@ impl Render for PipelineModal {
             },
             Some(Err(_)) => "The configuration has an error".into(),
             None => "No .gitlab-ci.yml or .github/workflows in this project".into(),
-        };
-        let agent_label = match &self.pipeline {
-            None => "Create a pipeline with the agent",
-            _ => "Improve with the agent",
-        };
-        let body: AnyElement = match &self.pipeline {
+        }
+    }
+
+    fn render_body(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        match &self.pipeline {
             Some(Ok(pipeline)) if !pipeline.jobs.is_empty() => {
-                let pipeline = pipeline.clone();
                 h_flex()
                     .flex_1()
                     .min_h_0()
                     .items_start()
-                    .child(self.render_diagram(&pipeline, window, cx))
+                    .child(self.render_diagram(pipeline, window, cx))
                     .child(self.render_checks(cx))
                     .into_any_element()
             }
@@ -1050,8 +1105,185 @@ impl Render for PipelineModal {
                     .color(Color::Muted),
                 )
                 .into_any_element(),
-        };
+        }
+    }
 
+    fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        h_flex()
+            .flex_none()
+            .px_3()
+            .py_2()
+            .gap_2()
+            .justify_between()
+            .border_b_1()
+            .border_color(cx.theme().colors().border)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .min_w_0()
+                    .child(Headline::new("CI/CD pipeline").size(HeadlineSize::Small))
+                    .child(
+                        Label::new(self.subtitle())
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .when_some(self.action_status.clone(), |row, (status, color)| {
+                        row.child(
+                            div().max_w(px(280.)).child(
+                                Label::new(status)
+                                    .size(LabelSize::XSmall)
+                                    .color(color)
+                                    .truncate(),
+                            ),
+                        )
+                    })
+                    .when_some(
+                        self.live_error.clone().filter(|_| self.mode == Mode::Live),
+                        |row, error| {
+                            row.child(
+                                div().max_w(px(280.)).child(
+                                    Label::new(error)
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Warning)
+                                        .truncate(),
+                                ),
+                            )
+                        },
+                    ),
+            )
+            .child(self.render_toolbar(cx))
+            .into_any_element()
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let agent_label = match &self.pipeline {
+            None => "Create a pipeline with the agent",
+            _ => "Improve with the agent",
+        };
+        h_flex()
+            .gap_1()
+            .when(matches!(&self.pipeline, Some(Ok(_))), |row| {
+                row.children(self.mode_buttons(cx))
+                    .children(self.run_buttons(cx))
+                    .children(self.playback_buttons(cx))
+            })
+            .when(!matches!(&self.pipeline, Some(Err(_))), |row| {
+                row.child(
+                    Button::new("pipeline-agent", agent_label)
+                        .style(ButtonStyle::Filled)
+                        .label_size(LabelSize::Small)
+                        .start_icon(Icon::new(IconName::Sparkle).size(IconSize::Small))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.send_to_agent(window, cx)),
+                        ),
+                )
+            })
+            .child(
+                IconButton::new("pipeline-close", IconName::Close)
+                    .icon_size(IconSize::Small)
+                    .tooltip(Tooltip::text("Close"))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
+            )
+            .into_any_element()
+    }
+
+    fn mode_buttons(&self, cx: &mut Context<Self>) -> [AnyElement; 2] {
+        [
+            ("pipeline-mode-simulation", "Simulation", Mode::Simulation),
+            ("pipeline-mode-live", "Live", Mode::Live),
+        ]
+        .map(|(id, label, mode)| {
+            Button::new(id, label)
+                .style(if self.mode == mode {
+                    ButtonStyle::Filled
+                } else {
+                    ButtonStyle::Subtle
+                })
+                .label_size(LabelSize::XSmall)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.mode = mode;
+                    if mode == Mode::Live {
+                        this.fetch_live(cx);
+                    }
+                    cx.notify();
+                }))
+                .into_any_element()
+        })
+    }
+
+    fn run_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut buttons = Vec::new();
+        let run = self.shown_run();
+        if run.is_some_and(|run| run.status == LiveStatus::Failed) {
+            buttons.push(
+                Button::new("pipeline-rerun-failed", "Rerun failed")
+                    .label_size(LabelSize::XSmall)
+                    .start_icon(Icon::new(IconName::RotateCw).size(IconSize::XSmall))
+                    .on_click(cx.listener(|this, _, _, cx| this.rerun_failed(cx)))
+                    .into_any_element(),
+            );
+        }
+        buttons.push(
+            Button::new(
+                "pipeline-lint",
+                if self.linting { "Linting…" } else { "Lint" },
+            )
+            .label_size(LabelSize::XSmall)
+            .disabled(self.linting)
+            .tooltip(Tooltip::text("Check the configuration without pushing"))
+            .on_click(cx.listener(|this, _, _, cx| this.run_lint(cx)))
+            .into_any_element(),
+        );
+        if let Some(run) = run.filter(|run| !run.url.is_empty()) {
+            let url = run.url.clone();
+            buttons.push(
+                IconButton::new("pipeline-open-run", IconName::ArrowUpRight)
+                    .icon_size(IconSize::Small)
+                    .tooltip(Tooltip::text("Open the run in the browser"))
+                    .on_click(move |_, _, cx| cx.open_url(&url))
+                    .into_any_element(),
+            );
+        }
+        buttons
+    }
+
+    fn playback_buttons(&self, cx: &mut Context<Self>) -> [AnyElement; 2] {
+        let (icon, tooltip) = if self.paused_at.is_none() {
+            (IconName::DebugPause, "Pause")
+        } else {
+            (IconName::PlayFilled, "Play")
+        };
+        [
+            IconButton::new("pipeline-play", icon)
+                .icon_size(IconSize::Small)
+                .tooltip(Tooltip::text(tooltip))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx)))
+                .into_any_element(),
+            IconButton::new("pipeline-restart", IconName::RotateCw)
+                .icon_size(IconSize::Small)
+                .tooltip(Tooltip::text("Replay from the start"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.started = Instant::now();
+                    this.paused_at = None;
+                    cx.notify();
+                }))
+                .into_any_element(),
+        ]
+    }
+}
+
+impl Render for PipelineModal {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.loaded_at.elapsed() >= RELOAD_EVERY {
+            self.reload();
+        }
+        if self.live_fetched_at.elapsed() >= LIVE_RELOAD_EVERY
+            && matches!(self.pipeline, Some(Ok(_)))
+        {
+            self.fetch_live(cx);
+        }
+        let viewport = window.viewport_size();
+        let body = self.render_body(window, cx);
         v_flex()
             .key_context("AtelierPipeline")
             .track_focus(&self.focus_handle)
@@ -1061,171 +1293,113 @@ impl Render for PipelineModal {
             .w(viewport.width * 0.9)
             .h(viewport.height * 0.82)
             .overflow_hidden()
-            .child(
-                h_flex()
-                    .flex_none()
-                    .px_3()
-                    .py_2()
-                    .gap_2()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(cx.theme().colors().border)
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .min_w_0()
-                            .child(Headline::new("CI/CD pipeline").size(HeadlineSize::Small))
-                            .child(
-                                Label::new(subtitle)
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted),
-                            )
-                            .when_some(self.action_status.clone(), |row, (status, color)| {
-                                row.child(
-                                    div().max_w(px(280.)).child(
-                                        Label::new(status)
-                                            .size(LabelSize::XSmall)
-                                            .color(color)
-                                            .truncate(),
-                                    ),
-                                )
-                            })
-                            .when_some(
-                                self.live_error.clone().filter(|_| self.mode == Mode::Live),
-                                |row, error| {
-                                    row.child(
-                                        div().max_w(px(280.)).child(
-                                            Label::new(error)
-                                                .size(LabelSize::XSmall)
-                                                .color(Color::Warning)
-                                                .truncate(),
-                                        ),
-                                    )
-                                },
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .when(matches!(&self.pipeline, Some(Ok(_))), |row| {
-                                row.child(
-                                    Button::new("pipeline-mode-simulation", "Simulation")
-                                        .style(if self.mode == Mode::Simulation {
-                                            ButtonStyle::Filled
-                                        } else {
-                                            ButtonStyle::Subtle
-                                        })
-                                        .label_size(LabelSize::XSmall)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.mode = Mode::Simulation;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("pipeline-mode-live", "Live")
-                                        .style(if self.mode == Mode::Live {
-                                            ButtonStyle::Filled
-                                        } else {
-                                            ButtonStyle::Subtle
-                                        })
-                                        .label_size(LabelSize::XSmall)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.mode = Mode::Live;
-                                            this.fetch_live(cx);
-                                            cx.notify();
-                                        })),
-                                )
-                                .when(
-                                    live_run
-                                        .as_ref()
-                                        .is_some_and(|run| run.status == LiveStatus::Failed),
-                                    |row| {
-                                        row.child(
-                                            Button::new("pipeline-rerun-failed", "Rerun failed")
-                                                .label_size(LabelSize::XSmall)
-                                                .start_icon(
-                                                    Icon::new(IconName::RotateCw)
-                                                        .size(IconSize::XSmall),
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.rerun_failed(cx)
-                                                })),
-                                        )
-                                    },
-                                )
-                                .child(
-                                    Button::new(
-                                        "pipeline-lint",
-                                        if self.linting { "Linting…" } else { "Lint" },
-                                    )
-                                    .label_size(LabelSize::XSmall)
-                                    .disabled(self.linting)
-                                    .tooltip(Tooltip::text(
-                                        "Check the configuration without pushing",
-                                    ))
-                                    .on_click(cx.listener(|this, _, _, cx| this.run_lint(cx))),
-                                )
-                                .when_some(
-                                    live_run
-                                        .clone()
-                                        .and_then(|run| (!run.url.is_empty()).then_some(run)),
-                                    |row, run| {
-                                        row.child(
-                                            IconButton::new(
-                                                "pipeline-open-run",
-                                                IconName::ArrowUpRight,
-                                            )
-                                            .icon_size(IconSize::Small)
-                                            .tooltip(Tooltip::text("Open the run in the browser"))
-                                            .on_click(move |_, _, cx| cx.open_url(&run.url)),
-                                        )
-                                    },
-                                )
-                                .child(
-                                    IconButton::new(
-                                        "pipeline-play",
-                                        if playing {
-                                            IconName::DebugPause
-                                        } else {
-                                            IconName::PlayFilled
-                                        },
-                                    )
-                                    .icon_size(IconSize::Small)
-                                    .tooltip(Tooltip::text(if playing { "Pause" } else { "Play" }))
-                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx))),
-                                )
-                                .child(
-                                    IconButton::new("pipeline-restart", IconName::RotateCw)
-                                        .icon_size(IconSize::Small)
-                                        .tooltip(Tooltip::text("Replay from the start"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.started = Instant::now();
-                                            this.paused_at = None;
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            .when(!matches!(&self.pipeline, Some(Err(_))), |row| {
-                                row.child(
-                                    Button::new("pipeline-agent", agent_label)
-                                        .style(ButtonStyle::Filled)
-                                        .label_size(LabelSize::Small)
-                                        .start_icon(
-                                            Icon::new(IconName::Sparkle).size(IconSize::Small),
-                                        )
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.send_to_agent(window, cx)
-                                        })),
-                                )
-                            })
-                            .child(
-                                IconButton::new("pipeline-close", IconName::Close)
-                                    .icon_size(IconSize::Small)
-                                    .tooltip(Tooltip::text("Close"))
-                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
-                            ),
-                    ),
-            )
+            .child(self.render_header(cx))
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::live::LiveJob;
+    use gpui::TestAppContext;
+    use settings::SettingsStore;
+
+    const CONFIGURATION: &str = "\
+stages: [test, deploy]
+unit:
+  stage: test
+  image: rust:1
+  script: cargo test
+ship:
+  stage: deploy
+  environment: production
+  when: manual
+  script: ./deploy.sh
+";
+
+    #[gpui::test]
+    fn draws_the_simulation_then_the_last_run(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let pipeline = pipeline::parse_gitlab(Path::new(".gitlab-ci.yml"), CONFIGURATION)
+            .expect("the configuration is valid");
+        let job = |name: &str, status| LiveJob {
+            id: "1".into(),
+            run_id: "7".into(),
+            name: name.into(),
+            status,
+            url: String::new(),
+        };
+        let run = LiveRun {
+            id: "7".into(),
+            status: LiveStatus::Failed,
+            url: "https://example.com/7".into(),
+            sha: "abc1234".into(),
+            jobs: vec![
+                job("unit", LiveStatus::Failed),
+                job("ship", LiveStatus::Running),
+            ],
+        };
+
+        let (modal, cx) = cx.add_window_view(|_, cx| {
+            let mut modal = PipelineModal::new(
+                WeakEntity::new_invalid(),
+                PathBuf::from("/pipeline-test/none"),
+                cx,
+            );
+            assert_eq!(
+                modal.subtitle(),
+                "No .gitlab-ci.yml or .github/workflows in this project"
+            );
+            modal.checks = pipeline::audit(&pipeline);
+            modal.ghosts = vec![Ghost {
+                column: 0,
+                label: "Secret scanning",
+            }];
+            modal.pipeline = Some(Ok(pipeline));
+            // Drawing must not start glab here.
+            modal.live_fetched_at = Instant::now();
+            modal
+        });
+        cx.run_until_parked();
+        modal.update(cx, |modal, cx| {
+            assert!(modal.subtitle().contains("2 jobs · 2 steps"));
+            assert!(modal.shown_run().is_none());
+            modal.live_run = Some(run);
+            modal.mode = Mode::Live;
+            modal.hovered = Some(0);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        modal.read_with(cx, |modal, _| {
+            assert!(modal.subtitle().contains("run 7 · commit abc1234"));
+            let Some(Ok(pipeline)) = &modal.pipeline else {
+                panic!("the pipeline is gone");
+            };
+            let clock = modal.clock(pipeline);
+            assert!(clock.live);
+            assert!(modal.column_state_at(pipeline, &clock, 0) == CardState::Failed);
+        });
+    }
+
+    #[test]
+    fn simulates_one_column_after_the_other() {
+        let at = |time: f32| {
+            let clock = Clock {
+                live: false,
+                time,
+                column_of: vec![0, 1],
+            };
+            [clock.simulated(0), clock.simulated(1)]
+        };
+        assert!(at(0.) == [CardState::Running, CardState::Waiting]);
+        assert!(at(STEP) == [CardState::Done, CardState::Running]);
+        assert!(at(STEP * 2.) == [CardState::Done, CardState::Done]);
     }
 }

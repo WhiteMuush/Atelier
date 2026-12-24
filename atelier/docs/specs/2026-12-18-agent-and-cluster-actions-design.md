@@ -36,10 +36,10 @@ The text is built by one pure function (`agent_context(&Snapshot, &Settings) -> 
 
 ## 2. Bundled DevOps skills
 
-- The 17 DevOps skills live in `atelier/skills/<name>/` (Markdown, with their reference files): ansible-playbook-builder, argocd-guide, azure-cloud-advisor, bash-script-builder, building-obsidian-doc-vault, docker-guide, docker-swarm-guide, drawing-architecture-diagrams, github-actions-expert, gitlab-ci-guide, helm-chart-builder, logging-setup, makefile-builder, metrics-setup, prometheus-grafana-setup, terraform-guide, tracing-setup.
+- The DevOps skills live in `atelier/skills/<name>/`. `SKILL.md` holds the rules that always apply (2,000 characters at most, checked by a test) and says which file of the folder to read for which task. `templates/` holds examples to copy.
 - `install-editor.sh` copies them to `~/.local/atelier.app/share/atelier/skills`, so they are in every release archive.
 - They are plain files. Nothing is written to `~/.claude` or to the user's projects; the agent only learns about them from the Atelier context, so outside Atelier it never sees them.
-- The context lists each skill as `name: description (path to SKILL.md)`, read from the front matter, with the skills matching the project's files first (`.tf` → terraform-guide, `Chart.yaml` → helm-chart-builder, `.gitlab-ci.yml` → gitlab-ci-guide, `Dockerfile` → docker-guide, and so on). The agent reads a skill only when the task needs it.
+- The context is sent with every session, so it stays short: the folder of the skills once, a one-line description of those that match the project's files (`.tf` → terraform-guide, `Chart.yaml` → helm-chart-builder, `.gitlab-ci.yml` → gitlab-ci-guide, `Dockerfile` → docker-guide, and so on), and only the name of the others. The agent reads a skill only when the task needs it.
 - At first start, Atelier asks once: "Give the AI agent Atelier's DevOps skills?" The answer is saved in Atelier's key-value store; the command "atelier dashboard: toggle agent skills" changes it.
 
 ## 3. Send to agent

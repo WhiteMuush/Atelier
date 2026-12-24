@@ -8,8 +8,9 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly REPO_DIR
 
 # Literals left alone: bundled font family names, Windows file names,
-# reverse-DNS ids, an internal language name, the copyright holder.
-export KEEP='Zed (Mono|Sans|Plex|Icons)|Zed\.exe|\.Zed\b|Zed Keybind Context|Zed Industries|^Zed \(Default\)$'
+# reverse-DNS ids, an internal language name, the copyright holder, and Zed's own
+# AI service: its account, plans, agent and hosted models are not Atelier's.
+export KEEP='Zed (Mono|Sans|Plex|Icons)|Zed\.exe|\.Zed\b|Zed Keybind Context|Zed Industries|^Zed \(Default\)$|Zed (AI|Pro|Business|Student|VIP|[Aa]gent|account|models)\b|Zed'\''s (hosted|complete|agent|edit predictions)|subscribe to Zed'
 
 # shellcheck disable=SC2016 # the single-quoted code is Perl, not shell
 rebrand_rust_strings() {
@@ -26,7 +27,7 @@ rebrand_rust_strings() {
 }
 
 rebrand_default_settings() {
-    perl -i -pe 's{(//.*)}{my $c = $1; $c =~ s/\bZed\b(?! Industries| Mono| Sans| Plex)/Atelier/g; $c}e' \
+    perl -i -pe 's{(//.*)}{my $c = $1; $c =~ s/\bZed\b(?! Industries| Mono| Sans| Plex| AI| Agent)/Atelier/g; $c}e' \
         "${REPO_DIR}"/assets/settings/*.json
 }
 

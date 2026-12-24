@@ -31,6 +31,31 @@ const MARKERS: &[(&str, &[&str])] = &[
     ),
     ("docker-swarm-guide", &["docker-stack.yml", "stack.yml"]),
     (
+        "kubernetes-guide",
+        &[
+            "k8s",
+            "kubernetes",
+            "manifests",
+            "kustomization.yaml",
+            "kustomization.yml",
+            "skaffold.yaml",
+        ],
+    ),
+    ("kubernetes-hardening", &["kyverno", "falco"]),
+    (
+        "devsecops-pipeline",
+        &[
+            ".gitleaks.toml",
+            ".gitleaksignore",
+            ".semgrepignore",
+            ".trivyignore",
+            ".trivyignore.yaml",
+            "trivy.yaml",
+        ],
+    ),
+    ("secrets-management", &[".sops.yaml"]),
+    ("supply-chain-security", &["cosign.pub"]),
+    (
         "ansible-playbook-builder",
         &[
             "ansible.cfg",
@@ -179,5 +204,37 @@ mod tests {
         let names = |list: &[Skill]| list.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
         assert_eq!(names(&relevant), ["helm-chart-builder", "terraform-guide"]);
         assert_eq!(names(&others), ["docker-guide"]);
+    }
+
+    /// Characters, about 550 tokens. A longer guide belongs in a file read on demand.
+    const SKILL_BUDGET: usize = 2000;
+
+    #[test]
+    fn bundled_skills_are_complete_and_short() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../atelier/skills");
+        let folders = std::fs::read_dir(&dir)
+            .expect("the skills are in the repository")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_dir())
+            .count();
+        let skills = load(&dir);
+        assert_eq!(skills.len(), folders, "a SKILL.md is missing or unreadable");
+        for skill in &skills {
+            let text = std::fs::read_to_string(&skill.path).expect("the skill is readable");
+            let folder = skill.path.parent().and_then(Path::file_name);
+            assert_eq!(folder, Some(skill.name.as_ref()));
+            assert!(!skill.description.is_empty(), "{}", skill.name);
+            assert!(
+                text.chars().count() <= SKILL_BUDGET,
+                "{} is too long: move details to another file of its folder",
+                skill.name
+            );
+        }
+        for (name, _) in MARKERS {
+            assert!(
+                skills.iter().any(|skill| skill.name == *name),
+                "no skill is named {name}"
+            );
+        }
     }
 }

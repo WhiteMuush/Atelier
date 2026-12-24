@@ -1,4 +1,5 @@
-//! The Docker/Podman tab: containers with their menu, the compose project, and images.
+//! The containers tab, for Docker or Podman: the services and images the project describes,
+//! started or not, then the other containers and images of the computer.
 
 use gpui::{Anchor, AnyElement, Context, SharedString, Window};
 use ui::{ContextMenu, Disclosure, PopoverMenu, Tooltip, prelude::*};
@@ -6,9 +7,11 @@ use ui::{ContextMenu, Disclosure, PopoverMenu, Tooltip, prelude::*};
 use crate::{
     DashboardPanel,
     actions::{menu_button, panel_entry, terminal_entry},
+    ansible::shell_line,
+    container_files::ComposeFile,
     docker::{self, Image},
     form::Field,
-    message,
+    message, namespace_heading,
     probes::{self, Container, Probe, shell_quote},
     row,
 };
@@ -34,17 +37,36 @@ impl DashboardPanel {
         }
 
         let mut rows = Vec::new();
-        if docker.compose {
-            rows.push(self.render_compose(engine, &docker.containers, cx));
+        if docker.compose && !docker.compose_installed {
+            rows.push(message(
+                "Install podman-compose to start the services: Podman needs it".into(),
+            ));
         }
-        if docker.containers.is_empty() {
-            if !docker.compose {
-                rows.push(message("No containers".into()));
-            }
-        } else {
+        for (index, file) in docker.files.composes.iter().enumerate() {
+            rows.extend(self.render_compose(engine, index, file, &docker.containers, cx));
+        }
+        rows.extend(self.render_image_files(docker, cx));
+        if !docker.compose && !docker.containers.is_empty() {
+            rows.push(namespace_heading("Running on this computer".into()));
             rows.extend(
                 docker
                     .containers
+                    .iter()
+                    .map(|container| self.render_container(engine, container, cx)),
+            );
+        }
+        if !docker.others.is_empty() {
+            rows.push(namespace_heading(
+                if docker.compose {
+                    "Outside this project"
+                } else {
+                    "Stopped on this computer"
+                }
+                .into(),
+            ));
+            rows.extend(
+                docker
+                    .others
                     .iter()
                     .map(|container| self.render_container(engine, container, cx)),
             );
@@ -56,10 +78,17 @@ impl DashboardPanel {
     fn render_compose(
         &self,
         engine: &'static str,
+        index: usize,
+        file: &ComposeFile,
         containers: &[Container],
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (summary, healthy) = docker::compose_summary(containers);
+    ) -> Vec<AnyElement> {
+        let containers: Vec<Container> = containers
+            .iter()
+            .filter(|container| container.compose_project() == Some(file.project.as_str()))
+            .cloned()
+            .collect();
+        let (summary, healthy) = docker::compose_summary(&containers);
         let color = if containers.is_empty() {
             Color::Muted
         } else if healthy {
@@ -68,37 +97,39 @@ impl DashboardPanel {
             Color::Warning
         };
         let up = self.command_button(
-            "compose-up",
+            format!("compose-up-{index}"),
             IconName::PlayOutlined,
             "Up (detached)",
             engine,
-            docker::compose_args(&["up", "--detach"]),
+            file.args(&["up", "--detach"]),
             cx,
         );
         let panel = cx.weak_entity();
-        let menu = PopoverMenu::new("compose-menu")
+        let menu_file = file.clone();
+        let menu = PopoverMenu::new(SharedString::from(format!("compose-menu-{index}")))
             .trigger_with_tooltip(
-                menu_button("compose-menu-trigger".into()),
+                menu_button(format!("compose-menu-trigger-{index}")),
                 Tooltip::text("Actions"),
             )
             .anchor(Anchor::TopRight)
             .menu(move |window, cx| {
                 let panel = panel.clone();
+                let file = menu_file.clone();
                 Some(ContextMenu::build(window, cx, move |menu, _, _| {
                     let menu = terminal_entry(
                         menu,
                         &panel,
                         "Follow logs",
-                        format!("{engine} compose logs --follow --tail 200"),
+                        shell_line(engine, &file.args(&["logs", "--follow", "--tail", "200"])),
                     );
                     let menu = terminal_entry(
                         menu,
                         &panel,
                         "Up and rebuild",
-                        format!("{engine} compose up --detach --build"),
+                        shell_line(engine, &file.args(&["up", "--detach", "--build"])),
                     );
                     panel_entry(menu, &panel, "Down…", move |panel, window, cx| {
-                        let args = docker::compose_args(&["down"]);
+                        let args = file.args(&["down"]);
                         panel.confirm_then(
                             LOCAL,
                             "Stop and remove the compose containers?",
@@ -110,9 +141,99 @@ impl DashboardPanel {
                     })
                 }))
             });
-        row("compose", Some(color), "compose", summary)
+        let mut rows = vec![
+            namespace_heading(file.path.display().to_string().into()),
+            row(
+                format!("compose-{index}"),
+                Some(color),
+                file.project.clone(),
+                summary,
+            )
             .end_slot(h_flex().child(up).child(menu))
-            .into_any_element()
+            .into_any_element(),
+        ];
+        for service in &file.services {
+            let mut running = containers
+                .iter()
+                .filter(|container| container.compose_service() == Some(service.name.as_str()))
+                .peekable();
+            if running.peek().is_none() {
+                let mut detail = vec!["not started".to_string()];
+                detail.push(match &service.image {
+                    Some(image) => image.clone(),
+                    None => "built from the project".to_string(),
+                });
+                detail.extend(service.ports.iter().map(|port| format!("port {port}")));
+                let start = self.command_button(
+                    format!("compose-start-{index}-{}", service.name),
+                    IconName::PlayOutlined,
+                    "Start this service",
+                    engine,
+                    file.args(&["up", "--detach", &service.name]),
+                    cx,
+                );
+                rows.push(
+                    row(
+                        format!("compose-service-{index}-{}", service.name),
+                        Some(Color::Muted),
+                        service.name.clone(),
+                        detail.join(" · "),
+                    )
+                    .end_slot_on_hover(start)
+                    .into_any_element(),
+                );
+            }
+            rows.extend(running.map(|container| self.render_container(engine, container, cx)));
+        }
+        rows
+    }
+
+    /// The images the project builds: whether each one exists, and how to build it.
+    fn render_image_files(
+        &self,
+        docker: &probes::Docker,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        if docker.files.images.is_empty() {
+            return Vec::new();
+        }
+        let engine = docker.engine;
+        let mut rows = vec![namespace_heading("Images of the project".into())];
+        for (index, file) in docker.files.images.iter().enumerate() {
+            let built = docker
+                .images
+                .iter()
+                .flatten()
+                .find(|image| file.is_built_as(&image.reference));
+            let state = match built {
+                Some(image) => format!("{} · {}", image.created, image.size),
+                None => "not built".to_string(),
+            };
+            let command = shell_line(engine, &file.build_args());
+            let tooltip = command.clone();
+            let build = IconButton::new(("image-build", index), IconName::ToolHammer)
+                .icon_size(IconSize::Small)
+                .icon_color(Color::Muted)
+                .tooltip(Tooltip::text(tooltip))
+                .on_click(cx.listener(move |panel, _, window, cx| {
+                    panel.run_in_terminal(command.clone(), window, cx)
+                }));
+            rows.push(
+                row(
+                    format!("image-file-{index}"),
+                    Some(if built.is_some() {
+                        Color::Success
+                    } else {
+                        Color::Muted
+                    }),
+                    file.name.clone(),
+                    format!("{state} · {}", file.path.display()),
+                )
+                .end_slot_on_hover(build)
+                .into_any_element(),
+            );
+        }
+        rows
     }
 
     fn render_container(
@@ -354,7 +475,7 @@ impl DashboardPanel {
         self.open_form(
             "Pull an image",
             vec![Field {
-                label: "Image (repository:tag)",
+                label: "Image (repository:tag)".into(),
                 value: String::new(),
             }],
             move |values| match docker::pull_args(&values[0]) {

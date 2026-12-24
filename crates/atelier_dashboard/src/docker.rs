@@ -159,13 +159,6 @@ pub fn prune_args() -> Vec<String> {
     vec!["image".into(), "prune".into(), "--force".into()]
 }
 
-pub fn compose_args(command: &[&str]) -> Vec<String> {
-    std::iter::once("compose")
-        .chain(command.iter().copied())
-        .map(String::from)
-        .collect()
-}
-
 /// `2/3 running`, or `not started` when compose has no container yet.
 pub fn compose_summary(containers: &[Container]) -> (String, bool) {
     if containers.is_empty() {
@@ -242,10 +235,6 @@ mod tests {
         assert_eq!(remove_args(&db), ["rm", "shop-db-1"]);
         assert_eq!(pull_args(" redis:7 ").expect("valid"), ["pull", "redis:7"]);
         assert!(pull_args("redis 7").is_err());
-        assert_eq!(
-            compose_args(&["up", "--detach"]),
-            ["compose", "up", "--detach"]
-        );
         assert_eq!(
             compose_summary(&[web.clone(), db]),
             ("1/2 running".into(), false)

@@ -11,7 +11,7 @@ use crate::{
     DashboardPanel, agent,
     commands::{self, ChartInfo, Incident},
     form::{Field, FormModal},
-    probes::{self, HelmRelease, Workload, kubectl_args},
+    probes::{self, HelmRelease, Workload, kubectl_args, shell_quote},
     production,
     security::Finding,
 };
@@ -459,7 +459,7 @@ impl DashboardPanel {
 
     pub(crate) fn render_chart_menu(
         &self,
-        chart_in_project: bool,
+        charts: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let panel = cx.weak_entity();
@@ -475,25 +475,33 @@ impl DashboardPanel {
             .menu(move |window, cx| {
                 let panel = panel.clone();
                 let context = context.clone();
+                let charts = charts.clone();
                 Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
-                    if chart_in_project {
-                        menu = terminal_entry(menu, &panel, "Lint", "helm lint .".into());
+                    let several = charts.len() > 1;
+                    for dir in charts {
+                        let path = commands::chart_path(&dir);
+                        if several {
+                            menu = menu.header(path.clone());
+                        }
+                        menu = terminal_entry(menu, &panel, "Lint", format!("helm lint {path}"));
                         menu = terminal_entry(
                             menu,
                             &panel,
                             "Update dependencies",
-                            "helm dependency update .".into(),
+                            format!("helm dependency update {path}"),
                         );
-                        menu = terminal_entry(menu, &panel, "Package", "helm package .".into());
+                        menu =
+                            terminal_entry(menu, &panel, "Package", format!("helm package {path}"));
+                        let push_dir = dir.clone();
                         menu = panel_entry(
                             menu,
                             &panel,
                             "Push to a registry…",
-                            |panel, window, cx| panel.open_push_form(window, cx),
+                            move |panel, window, cx| panel.open_push_form(&push_dir, window, cx),
                         );
                         let context = context.clone();
                         menu = panel_entry(menu, &panel, "Deploy…", move |panel, window, cx| {
-                            panel.open_deploy_form(context.clone(), window, cx)
+                            panel.open_deploy_form(&dir, context.clone(), window, cx)
                         });
                         menu = menu.separator();
                     }
@@ -505,9 +513,9 @@ impl DashboardPanel {
             .into_any_element()
     }
 
-    fn chart(&mut self, cx: &mut Context<Self>) -> Option<ChartInfo> {
+    fn chart(&mut self, dir: &Path, cx: &mut Context<Self>) -> Option<ChartInfo> {
         let root = self.root(cx)?;
-        let chart = std::fs::read_to_string(root.join("Chart.yaml"))
+        let chart = std::fs::read_to_string(root.join(dir).join("Chart.yaml"))
             .ok()
             .and_then(|text| commands::chart_info(&text));
         if chart.is_none() {
@@ -517,10 +525,12 @@ impl DashboardPanel {
         chart
     }
 
-    fn open_push_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(chart) = self.chart(cx) else {
+    fn open_push_form(&mut self, dir: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chart) = self.chart(dir, cx) else {
             return;
         };
+        let path = commands::chart_path(dir);
+        let preview_path = path.clone();
         let registry = self.remembered("helm-registry", cx);
         let confirm = production::is_production(&registry).then(|| registry.clone());
         let preview_chart = ChartInfo {
@@ -531,14 +541,14 @@ impl DashboardPanel {
         self.open_form(
             "Push the chart to an OCI registry",
             vec![Field {
-                label: "Registry (for example harbor.example.com/charts)",
+                label: "Registry (for example harbor.example.com/charts)".into(),
                 value: registry,
             }],
-            move |values| commands::helm_push(&preview_chart, &values[0]),
+            move |values| commands::helm_push(&preview_chart, &preview_path, &values[0]),
             confirm,
             "Push",
             move |panel, values, window, cx| {
-                let command = commands::helm_push(&chart, &values[0]);
+                let command = commands::helm_push(&chart, &path, &values[0]);
                 panel.remember("helm-registry", values[0].clone(), cx);
                 // On an authentication error, the next command logs in and the user runs it again.
                 let registry = values[0].trim_start_matches("oci://").split('/').next().unwrap_or_default().to_string();
@@ -557,11 +567,12 @@ impl DashboardPanel {
 
     fn open_deploy_form(
         &mut self,
+        dir: &Path,
         context: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(chart) = self.chart(cx) else {
+        let Some(chart) = self.chart(dir, cx) else {
             return;
         };
         let Some(root) = self.root(cx) else {
@@ -573,7 +584,12 @@ impl DashboardPanel {
             .kubernetes_namespace
             .as_ref()
             .map_or_else(|| "default".to_string(), |namespace| namespace.to_string());
-        let values = values_files(&root).into_iter().next().unwrap_or_default();
+        let values = values_files(&root.join(dir))
+            .into_iter()
+            .next()
+            .map(|file| shell_quote(&dir.join(file).to_string_lossy()))
+            .unwrap_or_default();
+        let path = commands::chart_path(dir);
         let confirm = context
             .clone()
             .filter(|context| production::is_production(context))
@@ -582,27 +598,36 @@ impl DashboardPanel {
         let command = move |context: &Option<String>, values: &[String]| {
             format!(
                 "helm {}",
-                commands::helm_deploy(context.as_deref(), &values[0], &values[1], &values[2])
-                    .join(" ")
+                commands::helm_deploy(
+                    context.as_deref(),
+                    &values[0],
+                    &path,
+                    &values[1],
+                    &values[2]
+                )
+                .join(" ")
             )
         };
         self.open_form(
             "Deploy the chart",
             vec![
                 Field {
-                    label: "Release name",
+                    label: "Release name".into(),
                     value: chart.name,
                 },
                 Field {
-                    label: "Namespace",
+                    label: "Namespace".into(),
                     value: namespace,
                 },
                 Field {
-                    label: "Values file",
+                    label: "Values file".into(),
                     value: values,
                 },
             ],
-            move |values| command(&preview_context, values),
+            {
+                let command = command.clone();
+                move |values| command(&preview_context, values)
+            },
             confirm,
             "Deploy",
             move |panel, values, window, cx| {
@@ -618,11 +643,11 @@ impl DashboardPanel {
             "Pull a chart",
             vec![
                 Field {
-                    label: "Chart (oci://… or repository/chart)",
+                    label: "Chart (oci://… or repository/chart)".into(),
                     value: String::new(),
                 },
                 Field {
-                    label: "Folder",
+                    label: "Folder".into(),
                     value: "charts".into(),
                 },
             ],
@@ -772,11 +797,11 @@ impl DashboardPanel {
             "Upgrade the release to another chart version",
             vec![
                 Field {
-                    label: "Chart (oci://…, repository/chart or folder)",
+                    label: "Chart (oci://…, repository/chart or folder)".into(),
                     value: String::new(),
                 },
                 Field {
-                    label: "Version",
+                    label: "Version".into(),
                     value: String::new(),
                 },
             ],
@@ -878,11 +903,11 @@ impl DashboardPanel {
             },
             vec![
                 Field {
-                    label: "Image (for example harbor.example.com/shop/api)",
+                    label: "Image (for example harbor.example.com/shop/api)".into(),
                     value: image,
                 },
                 Field {
-                    label: "Tag (current commit)",
+                    label: "Tag (current commit)".into(),
                     value: tag,
                 },
             ],

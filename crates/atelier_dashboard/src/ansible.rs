@@ -22,13 +22,7 @@ const INVENTORY_FILES: [&str; 7] = [
 
 /// The inventory to pass with `-i`: none when `ansible.cfg` already names one.
 pub fn inventory_arg(root: &Path) -> Option<String> {
-    if root.join("ansible.cfg").is_file() {
-        return None;
-    }
-    INVENTORY_FILES
-        .iter()
-        .find(|name| root.join(name).exists())
-        .map(|name| name.to_string())
+    crate::ansible_project::inventory_arg(root, &INVENTORY_FILES)
 }
 
 pub fn is_ansible_project(root: &Path) -> bool {

@@ -32,6 +32,9 @@ check_archive() {
         share/atelier/skills share/icons/hicolor/512x512/apps/atelier.png share/icons/hicolor/1024x1024/apps/atelier.png; do
         [[ -e "${app}/${file}" ]] || { printf 'missing in the archive: %s\n' "${file}" >&2; return 1; }
     done
+    for file in NOTICE LICENSE-GPL LICENSE-APACHE THIRD-PARTY.md WEBRTC.md fonts/ibm-plex-sans/license.txt fonts/lilex/OFL.txt; do
+        [[ -s "${app}/share/atelier/licenses/${file}" ]] || { printf 'missing license in the archive: %s\n' "${file}" >&2; return 1; }
+    done
     [[ "$(< "${app}/share/atelier/version")" == "${tag}" ]]
     printf 'Highest glibc needed: %s\n' \
         "$(objdump -T "${app}/bin/atelier" "${app}/libexec/atelier-editor" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 1)"

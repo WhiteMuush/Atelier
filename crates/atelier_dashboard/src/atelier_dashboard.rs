@@ -1,19 +1,25 @@
 mod actions;
 mod agent;
 mod agent_context;
+mod agent_map;
+mod agent_map_view;
 mod ansible;
+mod ansible_project;
 mod ansible_view;
 mod ci;
 mod commands;
+mod container_files;
 mod docker;
 mod docker_actions;
 mod form;
 mod kube;
 mod kube_actions;
+mod kube_network;
 mod launcher;
 mod live;
 mod log_view;
 mod map;
+mod map_links;
 mod map_scope;
 mod map_view;
 mod motion;
@@ -114,11 +120,16 @@ pub fn init(cx: &mut App) {
         workspace.register_action(open_tool);
         workspace.register_action(show_pipeline);
         workspace.register_action(update_atelier);
+        workspace.register_action(
+            |workspace, _: &zed_actions::agent::ShowSessions, window, cx| {
+                show_map(workspace, None, Some(true), window, cx)
+            },
+        );
         workspace.register_action(|workspace, _: &ShowMap, window, cx| {
-            show_map(workspace, None, window, cx)
+            show_map(workspace, None, None, window, cx)
         });
         workspace.register_action(|workspace, action: &ShowToolMap, window, cx| {
-            show_map(workspace, Some(action.tool), window, cx)
+            show_map(workspace, Some(action.tool), Some(false), window, cx)
         });
         workspace.register_action(|workspace, _: &ToggleLauncher, _, cx| {
             if let Some(launcher) = workspace.status_bar().read(cx).item_of_type::<Launcher>() {
@@ -199,9 +210,11 @@ fn show_pipeline(
     });
 }
 
+/// `agents`: the AI sessions rather than the project, or what was shown last time.
 fn show_map(
     workspace: &mut Workspace,
     tool: Option<Tool>,
+    agents: Option<bool>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
@@ -213,7 +226,7 @@ fn show_map(
     };
     let handle = cx.weak_entity();
     workspace.toggle_modal(window, cx, |_, cx| {
-        map_view::MapModal::new(handle, state, root, tool, cx)
+        map_view::MapModal::new(handle, state, root, tool, agents, cx)
     });
 }
 
@@ -958,12 +971,12 @@ impl DashboardPanel {
             Some(Ok(helm)) => helm,
         };
 
-        let header_actions = vec![self.render_chart_menu(helm.chart_in_project, cx)];
+        let header_actions = vec![self.render_chart_menu(helm.charts.clone(), cx)];
 
         let rows = match &helm.releases {
             Err(error) => vec![message(error.clone())],
             Ok(releases) if releases.is_empty() => {
-                vec![message("No releases in this namespace".into())]
+                vec![message("No releases found in the cluster".into())]
             }
             Ok(releases) => releases
                 .iter()
@@ -979,7 +992,10 @@ impl DashboardPanel {
                         format!("helm-{}-{name}", release.namespace),
                         Some(color),
                         name,
-                        format!("{} · rev {}", release.chart, release.revision),
+                        format!(
+                            "{} · {} · rev {}",
+                            release.namespace, release.chart, release.revision
+                        ),
                     )
                     .end_slot(menu)
                     .into_any_element()

@@ -813,7 +813,7 @@
   "scroll_sensitivity": 1.0,
   // Whether to zoom the editor font size with the mouse wheel
   // while holding the primary modifier key (Cmd on macOS, Ctrl on other platforms).
-  "mouse_wheel_zoom": false,
+  "mouse_wheel_zoom": true,
   // Scroll sensitivity multiplier for fast scrolling. This multiplier is applied
   // to both the horizontal and vertical delta values while scrolling. Fast scrolling
   // happens when a user holds the alt or option key while scrolling.
@@ -1445,7 +1445,7 @@
     //
     // Default: true
     "show_merge_conflict_indicator": true,
-    // Whether to automatically generate a title for Atelier Agent threads using the
+    // Whether to automatically generate a title for Zed Agent threads using the
     // summary model. When disabled, titles are only created when manually
     // requested (e.g. via the thread's "Regenerate Thread Title" action).
     //

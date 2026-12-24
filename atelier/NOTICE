@@ -1,0 +1,21 @@
+Atelier
+Copyright (C) 2026 WhiteMuush and the Atelier contributors
+
+Atelier is a modified version of the Zed editor (https://github.com/zed-industries/zed),
+Copyright (C) Zed Industries, Inc. and the Zed contributors. The changes started in
+December 2026. Their full list, with dates, is the history of the repository below.
+Atelier is not made, supported or approved by Zed Industries.
+
+Atelier is free software: you can redistribute it and modify it under the terms of the
+GNU General Public License, version 3 or any later version (LICENSE-GPL). Some components
+are under the Apache License 2.0 (LICENSE-APACHE), as marked in their crates or folders.
+It comes WITHOUT ANY WARRANTY, not even the implied warranty of MERCHANTABILITY or
+FITNESS FOR A PARTICULAR PURPOSE.
+
+Source code of every release: https://github.com/WhiteMuush/Atelier/releases
+(the "Source code" files, next to the archive).
+
+Other software in this program, and the licenses it asks to keep:
+- THIRD-PARTY.md: Rust libraries, themes and icons
+- WEBRTC.md: the WebRTC library and what it contains
+- fonts/: IBM Plex Sans and Lilex

@@ -1304,6 +1304,7 @@ dependencies = [
 name = "atelier_dashboard"
 version = "0.1.0"
 dependencies = [
+ "acp_thread",
  "agent_servers",
  "agent_ui",
  "anyhow",
@@ -1325,6 +1326,8 @@ dependencies = [
  "smol",
  "task",
  "text",
+ "theme",
+ "theme_settings",
  "ui",
  "util",
  "which",

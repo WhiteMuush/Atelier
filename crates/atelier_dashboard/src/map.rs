@@ -2,12 +2,16 @@
 //! Every card says what is in place and what is wrong; ghost cards say what is missing and
 //! struck cards what could go. Each verdict comes from a written rule and carries its reason.
 
-use std::path::PathBuf;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 use crate::{
     Tool,
     ansible::Inventory,
-    pipeline::{Check, Pipeline, Role},
+    kube_network::Network,
+    pipeline::{Check, Job, Pipeline, Provider, Role},
     probes::Workload,
     terraform::{self, ConfigFacts, StateResource},
 };
@@ -73,6 +77,11 @@ pub enum Target {
         namespace: String,
         resource: String,
     },
+    /// What surrounds the workloads: a service, an ingress or a volume claim.
+    ClusterObject {
+        namespace: String,
+        resource: String,
+    },
     Release {
         name: String,
         namespace: String,
@@ -96,6 +105,9 @@ pub struct Node {
     pub zone: bool,
     /// What a CI job does, or what a missing one would do.
     pub role: Option<Role>,
+    /// A zone that is one step of a chain: its cards are stacked, and the steps follow each
+    /// other from left to right.
+    pub step: bool,
 }
 
 impl Node {
@@ -116,6 +128,7 @@ impl Node {
             parent: None,
             zone: false,
             role: None,
+            step: false,
         }
     }
 
@@ -143,7 +156,10 @@ impl Node {
                 ) || self.layer == Layer::Build && !self.zone && !chart
             }
             Tool::Kubernetes => {
-                matches!(self.target, Target::Workload { .. }) || self.role == Some(Role::Deploy)
+                matches!(
+                    self.target,
+                    Target::Workload { .. } | Target::ClusterObject { .. }
+                ) || self.role == Some(Role::Deploy)
             }
             Tool::Helm => chart || matches!(self.target, Target::Release { .. }),
             Tool::Terraform => matches!(
@@ -203,6 +219,8 @@ pub struct Input {
     pub pipeline: Option<(Pipeline, Vec<Check>)>,
     pub dockerfile: Option<String>,
     pub dockerignore: bool,
+    /// `(name, Dockerfile)` of the images built from other files than the root's.
+    pub images: Vec<(String, PathBuf)>,
     /// `(name, state, status, image)` of every container.
     pub containers: Vec<(String, String, String, String)>,
     pub dangling_images: usize,
@@ -210,10 +228,13 @@ pub struct Input {
     /// The inventory and every playbook with the `hosts:` of its plays.
     pub ansible: Option<(Inventory, Vec<(String, Vec<String>)>)>,
     pub workloads: Vec<Workload>,
+    pub network: Option<Network>,
+    /// `(name, volumes, networks)` of the containers.
+    pub container_links: Vec<(String, Vec<String>, Vec<String>)>,
     pub releases: Vec<Release>,
     pub charts: Vec<Chart>,
-    /// The image repository of the chart in the project, from `values.yaml`.
-    pub chart_image: Option<String>,
+    /// The image repositories of the charts in the project, from their `values.yaml`.
+    pub chart_images: Vec<String>,
 }
 
 #[derive(Default, Debug)]
@@ -364,16 +385,37 @@ impl Map {
                 Layer::Ci | Layer::Build | Layer::Config
             )
         };
-        let rows: [Vec<usize>; 2] = [
+        let mut placed: Vec<usize> = Vec::new();
+        let mut rows: [Vec<usize>; 2] = [
             roots.iter().copied().filter(flow).collect(),
             roots.iter().copied().filter(|index| !flow(index)).collect(),
         ];
         let mut y = metrics.padding + metrics.arc_room;
         let mut width: f32 = 0.;
-        for row in rows.iter().filter(|row| !row.is_empty()) {
+        for row in rows.iter_mut().filter(|row| !row.is_empty()) {
+            // Each zone goes under what it is linked to, so that the arrows do not cross.
+            let above = |index: usize| -> f32 {
+                let linked: Vec<f32> = self
+                    .edges
+                    .iter()
+                    .map(|&(from, to)| (self.root_of(from), self.root_of(to)))
+                    .filter(|&(from, to)| to == index && placed.contains(&from))
+                    .map(|(from, _)| rects[from].x + rects[from].w / 2.)
+                    .collect();
+                if linked.is_empty() {
+                    f32::MAX
+                } else {
+                    linked.iter().sum::<f32>() / linked.len() as f32
+                }
+            };
+            let mut order: Vec<(f32, usize)> =
+                row.iter().map(|&index| (above(index), index)).collect();
+            order.sort_by(|left, right| left.0.total_cmp(&right.0));
+            *row = order.into_iter().map(|(_, index)| index).collect();
             let mut x = metrics.padding;
             let mut tallest: f32 = 0.;
-            for &root in row {
+            for &root in row.iter() {
+                placed.push(root);
                 place(root, x, y, &children, &mut rects);
                 x += rects[root].w + metrics.zone_gap;
                 tallest = tallest.max(rects[root].h);
@@ -418,6 +460,22 @@ pub struct Metrics {
     pub columns: usize,
 }
 
+impl Metrics {
+    pub fn scaled(self, zoom: f32) -> Self {
+        Self {
+            card_w: self.card_w * zoom,
+            card_h: self.card_h * zoom,
+            gap: self.gap * zoom,
+            header: self.header * zoom,
+            zone_gap: self.zone_gap * zoom,
+            row_gap: self.row_gap * zoom,
+            padding: self.padding * zoom,
+            arc_room: self.arc_room * zoom,
+            columns: self.columns,
+        }
+    }
+}
+
 /// The scroll offset that brings the focused cards to the middle of a `(width, height)` view,
 /// or their top-left corner in view when they do not fit.
 pub fn offset_to_focus(rects: &[Rect], focus: &[bool], view: (f32, f32)) -> (f32, f32) {
@@ -440,6 +498,9 @@ pub fn offset_to_focus(rects: &[Rect], focus: &[bool], view: (f32, f32)) -> (f32
     (offset(left, right, view.0), offset(top, bottom, view.1))
 }
 
+/// How many cards a step stacks before it takes another column.
+const STEP_ROWS: usize = 8;
+
 /// Sizes `index` and its zones; children are packed in rows that wrap.
 fn measure(
     index: usize,
@@ -459,8 +520,21 @@ fn measure(
     for &child in &children[index] {
         measure(child, nodes, children, metrics, rects);
     }
-    let cards_wide =
-        metrics.columns as f32 * metrics.card_w + (metrics.columns as f32 - 1.) * metrics.gap;
+    let chain = children[index].iter().any(|&child| nodes[child].step);
+    let cards_wide = if nodes[index].step {
+        let columns = children[index].len().div_ceil(STEP_ROWS).max(1) as f32;
+        columns * metrics.card_w + (columns - 1.) * metrics.gap
+    } else if chain {
+        f32::INFINITY
+    } else {
+        metrics.columns as f32 * metrics.card_w + (metrics.columns as f32 - 1.) * metrics.gap
+    };
+    // Between two steps of a chain there is an arrow.
+    let gap_after = if chain {
+        metrics.zone_gap * 1.6
+    } else {
+        metrics.gap
+    };
     let limit = children[index]
         .iter()
         .map(|&child| rects[child].w)
@@ -478,9 +552,9 @@ fn measure(
         }
         rects[child].x = x;
         rects[child].y = y;
-        x += size.w + metrics.gap;
+        x += size.w + gap_after;
         row_h = row_h.max(size.h);
-        widest = widest.max(x - metrics.gap);
+        widest = widest.max(x - gap_after);
         previous_zone = Some(nodes[child].zone);
     }
     let content_h = if children[index].is_empty() {
@@ -527,104 +601,434 @@ pub fn is_release_of(release_chart: &str, chart: &str) -> bool {
         .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
 }
 
-pub fn build(input: Input) -> Map {
-    let mut map = Map::default();
-    let source = input
-        .pipeline
-        .as_ref()
-        .map(|(pipeline, _)| pipeline.source.to_lowercase())
-        .unwrap_or_default();
+/// Cards of a pipeline step shown before the rest is folded into one.
+const JOBS_SHOWN: usize = 4;
+/// Workflows drawn as a chain of their own before the rest is folded into one card.
+const WORKFLOWS_SHOWN: usize = 6;
 
-    // Code & CI: one card per job, ghosts for what the DevSecOps audit misses.
-    let mut build_jobs = Vec::new();
-    let mut deploy_jobs = Vec::new();
-    let ci = map.zone(Layer::Ci, "Pipeline", "runs on every push", None);
-    match &input.pipeline {
-        Some((pipeline, checks)) => {
-            for job in &pipeline.jobs {
-                let mut node = Node::new(
-                    Layer::Ci,
-                    job.name.clone(),
-                    job.stage.clone(),
-                    Target::File {
-                        path: job.file.clone(),
-                        line: job.line,
-                    },
-                );
-                node.role = Some(job.role);
-                if job.role == Role::Deploy && job.environment.is_none() {
-                    node.flag(
-                        "Deploys without a declared environment: no approval gate",
-                        false,
-                    );
-                }
-                let index = map.push_in(ci, node);
-                match job.role {
-                    Role::Build | Role::SupplyChain => build_jobs.push(index),
-                    Role::Deploy => deploy_jobs.push(index),
-                    _ => {}
-                }
-            }
-            for check in checks.iter().filter(|check| !check.passed) {
-                let mut ghost = Node::ghost(
-                    Layer::Ci,
-                    check.label,
-                    "The DevSecOps audit of the pipeline expects it.",
-                );
-                ghost.role = check.missing_role;
-                map.push_in(ci, ghost);
-            }
+fn job_node(job: &Job, step: &str) -> Node {
+    let mut detail = Vec::new();
+    if let Some(environment) = &job.environment {
+        detail.push(format!("to {environment}"));
+    }
+    if job.manual {
+        detail.push("manual".to_string());
+    }
+    if let Some(image) = &job.image {
+        detail.push(image.clone());
+    }
+    if detail.is_empty() && job.stage != step {
+        detail.push(job.stage.clone());
+    }
+    let mut node = Node::new(
+        Layer::Ci,
+        job.name.clone(),
+        detail.join(" · "),
+        Target::File {
+            path: job.file.clone(),
+            line: job.line,
+        },
+    );
+    node.role = Some(job.role);
+    if job.role == Role::Deploy && job.environment.is_none() {
+        node.flag(
+            "Deploys without a declared environment: no approval gate",
+            false,
+        );
+    }
+    node
+}
+
+/// Jobs folded into one card, which opens the first of them.
+fn folded_node(jobs: &[&Job], title: String) -> Node {
+    let names: Vec<&str> = jobs.iter().map(|job| job.name.as_str()).collect();
+    let target = jobs.first().map_or(Target::None, |job| Target::File {
+        path: job.file.clone(),
+        line: job.line,
+    });
+    Node::new(Layer::Ci, title, names.join(", "), target)
+}
+
+/// What the jobs of a step without a name have in common.
+fn step_title(jobs: &[usize], pipeline: &Pipeline, column: usize) -> String {
+    let mut roles = jobs.iter().map(|&job| pipeline.jobs[job].role);
+    let first = roles.next();
+    let title = match first.filter(|first| roles.all(|role| role == *first)) {
+        Some(Role::Lint) => "Lint",
+        Some(Role::Test) => "Test",
+        Some(Role::Security) => "Security",
+        Some(Role::Build) => "Build",
+        Some(Role::SupplyChain) => "Supply chain",
+        Some(Role::Deploy) => "Deploy",
+        Some(Role::Other) | None => return format!("Step {}", column + 1),
+    };
+    title.to_string()
+}
+
+/// Draws the pipeline as it runs: one zone per step, in order, linked to the next one. Each
+/// GitHub workflow is a chain of its own. Returns the cards that build and that deploy.
+fn push_pipeline(
+    map: &mut Map,
+    ci: usize,
+    pipeline: &Pipeline,
+    checks: &[Check],
+) -> (Vec<usize>, Vec<usize>) {
+    let mut cards: Vec<Option<usize>> = vec![None; pipeline.jobs.len()];
+    let mut files: Vec<&PathBuf> = Vec::new();
+    for job in &pipeline.jobs {
+        if !files.contains(&&job.file) {
+            files.push(&job.file);
         }
-        None => {
-            map.push_in(
-                ci,
-                Node::ghost(
-                    Layer::Ci,
-                    "CI pipeline",
-                    "Nothing tests or builds the project on each push.",
-                ),
-            );
+    }
+    let by_workflow = pipeline.provider == Provider::GitHub && files.len() > 1;
+    let ships = |file: &PathBuf| {
+        pipeline.jobs.iter().any(|job| {
+            &job.file == file && matches!(job.role, Role::Build | Role::SupplyChain | Role::Deploy)
+        })
+    };
+    let chains: Vec<Option<&PathBuf>> = if by_workflow {
+        files.sort_by_key(|file| !ships(file));
+        files.iter().copied().map(Some).collect()
+    } else {
+        vec![None]
+    };
+    let mut steps: Vec<(usize, Vec<Role>)> = Vec::new();
+    for file in chains.iter().take(WORKFLOWS_SHOWN) {
+        let of_chain = |job: usize| file.is_none_or(|file| &pipeline.jobs[job].file == file);
+        let parent = match file {
+            Some(file) => {
+                let name = file.file_stem().unwrap_or_default().to_string_lossy();
+                map.zone(Layer::Ci, &name, "workflow", Some(ci))
+            }
+            None => ci,
+        };
+        let mut previous = None;
+        for (column, jobs) in pipeline.layout.iter().enumerate() {
+            let jobs: Vec<usize> = jobs.iter().copied().filter(|&job| of_chain(job)).collect();
+            if jobs.is_empty() {
+                continue;
+            }
+            let title = match pipeline.provider {
+                Provider::GitLab => pipeline.columns[column].clone(),
+                Provider::GitHub => step_title(&jobs, pipeline, column),
+            };
+            let count = match jobs.len() {
+                1 => "1 job".to_string(),
+                count => format!("{count} jobs in parallel"),
+            };
+            let step = map.zone(Layer::Ci, &title, &count, Some(parent));
+            map.nodes[step].step = true;
+            // What other cards depend on, or what is wrong, is never folded.
+            let plain = |job: usize| {
+                !matches!(
+                    pipeline.jobs[job].role,
+                    Role::Build | Role::SupplyChain | Role::Deploy
+                )
+            };
+            let mut room =
+                JOBS_SHOWN.saturating_sub(jobs.iter().filter(|&&job| !plain(job)).count());
+            if jobs.iter().filter(|&&job| plain(job)).count() == room + 1 {
+                // A card that stands for a single job would take the same place.
+                room += 1;
+            }
+            let mut folded = Vec::new();
+            for &index in &jobs {
+                let job = &pipeline.jobs[index];
+                if plain(index) {
+                    if room == 0 {
+                        folded.push(job);
+                        continue;
+                    }
+                    room -= 1;
+                }
+                cards[index] = Some(map.push_in(step, job_node(job, &title)));
+            }
+            if !folded.is_empty() {
+                let title = format!("{} more jobs", folded.len());
+                map.push_in(step, folded_node(&folded, title));
+            }
+            if let Some(previous) = previous.replace(step) {
+                map.link(previous, step);
+            }
+            let roles = jobs.iter().map(|&job| pipeline.jobs[job].role).collect();
+            steps.push((step, roles));
+        }
+    }
+    let hidden = chains.get(WORKFLOWS_SHOWN..).unwrap_or_default();
+    if !hidden.is_empty() {
+        let jobs: Vec<&Job> = pipeline
+            .jobs
+            .iter()
+            .filter(|job| hidden.contains(&Some(&job.file)))
+            .collect();
+        map.push_in(
+            ci,
+            folded_node(&jobs, format!("{} more workflows", hidden.len())),
+        );
+    }
+    for &(from, to) in &pipeline.edges {
+        if let (Some(from), Some(to)) = (cards[from], cards[to]) {
+            map.link(from, to);
         }
     }
 
-    // Build: the project's own image.
+    // What the DevSecOps audit misses goes in the step that does the same kind of work.
+    let mut missing_step = None;
+    for check in checks.iter().filter(|check| !check.passed) {
+        let mut ghost = Node::ghost(
+            Layer::Ci,
+            check.label,
+            "The DevSecOps audit of the pipeline expects it.",
+        );
+        ghost.role = check.missing_role;
+        let step = steps
+            .iter()
+            .find(|(_, roles)| check.missing_role.is_some_and(|role| roles.contains(&role)))
+            .map(|(step, _)| *step);
+        let step = step.unwrap_or_else(|| {
+            *missing_step.get_or_insert_with(|| {
+                let zone = map.zone(Layer::Ci, "To add", "no step does it", Some(ci));
+                map.nodes[zone].step = !by_workflow;
+                zone
+            })
+        });
+        map.push_in(step, ghost);
+    }
+
+    let with_role = |wanted: &[Role]| -> Vec<usize> {
+        pipeline
+            .jobs
+            .iter()
+            .zip(&cards)
+            .filter(|(job, _)| wanted.contains(&job.role))
+            .filter_map(|(_, card)| *card)
+            .collect()
+    };
+    (
+        with_role(&[Role::Build, Role::SupplyChain]),
+        with_role(&[Role::Deploy]),
+    )
+}
+
+/// A namespace drawn as what a request goes through: ingresses, services, workloads, volumes.
+/// The services and claims are kept as `(index in the network, card)`.
+struct Namespace {
+    name: String,
+    apps: usize,
+    services: Vec<(usize, usize)>,
+    claims: Vec<(usize, usize)>,
+}
+
+impl Namespace {
+    fn new(
+        map: &mut Map,
+        cluster: Option<usize>,
+        name: &str,
+        network: &Network,
+        workloads: &[Workload],
+    ) -> Self {
+        let zone = map.zone(Layer::Runtime, name, "namespace", cluster);
+        // In the order of the workloads they lead to, so that the links do not cross.
+        let first = |leads: &dyn Fn(&Workload) -> bool| workloads.iter().position(leads);
+        let mut services: Vec<(usize, usize)> = network
+            .services
+            .iter()
+            .enumerate()
+            .filter(|(_, service)| service.namespace == name)
+            .filter_map(|(index, service)| {
+                let workload = first(&|workload| service.leads_to(workload));
+                let broken = !service.selector.is_empty() && service.answers == Some(false);
+                match workload {
+                    Some(workload) => Some((workload, index)),
+                    None => broken.then_some((usize::MAX, index)),
+                }
+            })
+            .collect();
+        services.sort();
+        let mut claims: Vec<(usize, usize)> = network
+            .claims
+            .iter()
+            .enumerate()
+            .filter_map(|(index, claim)| {
+                Some((first(&|workload| claim.is_mounted_by(workload))?, index))
+            })
+            .collect();
+        claims.sort();
+        let shown = |service: &String| {
+            services
+                .iter()
+                .position(|(_, index)| network.services[*index].name == *service)
+        };
+        let exists = |service: &String| {
+            network
+                .services
+                .iter()
+                .any(|known| known.namespace == name && known.name == *service)
+        };
+        let mut ingresses: Vec<(usize, usize)> = network
+            .ingresses
+            .iter()
+            .enumerate()
+            .filter(|(_, ingress)| ingress.namespace == name)
+            .filter_map(|(index, ingress)| {
+                let service = ingress.services.iter().find_map(shown);
+                let broken = !ingress.services.iter().all(exists);
+                match service {
+                    Some(service) => Some((service, index)),
+                    None => broken.then_some((usize::MAX, index)),
+                }
+            })
+            .collect();
+        ingresses.sort();
+
+        let mut namespace = Self {
+            name: name.to_string(),
+            apps: zone,
+            services: Vec::new(),
+            claims: Vec::new(),
+        };
+        if services.is_empty() && ingresses.is_empty() && claims.is_empty() {
+            return namespace;
+        }
+        let step = |map: &mut Map, title: &str| {
+            let step = map.zone(Layer::Runtime, title, "", Some(zone));
+            map.nodes[step].step = true;
+            step
+        };
+        let object = |title: &str, detail: String, kind: &str| {
+            Node::new(
+                Layer::Runtime,
+                title,
+                detail,
+                Target::ClusterObject {
+                    namespace: name.to_string(),
+                    resource: format!("{kind}/{title}"),
+                },
+            )
+        };
+        let entry = (!ingresses.is_empty()).then(|| step(map, "Entry"));
+        let service_step = (!services.is_empty()).then(|| step(map, "Services"));
+        namespace.apps = step(map, "Apps");
+        let storage = (!claims.is_empty()).then(|| step(map, "Volumes"));
+
+        for (_, index) in services {
+            let service = &network.services[index];
+            let ports: Vec<String> = service.ports.iter().map(u64::to_string).collect();
+            let kind = if service.kind.is_empty() {
+                "service"
+            } else {
+                &service.kind
+            };
+            let mut detail = kind.to_string();
+            if !ports.is_empty() {
+                detail.push_str(&format!(" · port {}", ports.join(", ")));
+            }
+            let mut node = object(&service.name, detail, "service");
+            if service.answers == Some(false) {
+                node.flag("No ready pod answers behind it", true);
+            }
+            if let Some(step) = service_step {
+                namespace.services.push((index, map.push_in(step, node)));
+            }
+        }
+        for (_, index) in ingresses {
+            let ingress = &network.ingresses[index];
+            let mut node = object(&ingress.name, ingress.hosts.join(", "), "ingress");
+            for missing in ingress.services.iter().filter(|service| !exists(service)) {
+                node.flag(
+                    format!("Sends to the service {missing}, which does not exist"),
+                    true,
+                );
+            }
+            let Some(step) = entry else { continue };
+            let card = map.push_in(step, node);
+            for (service, service_card) in &namespace.services {
+                if ingress.services.contains(&network.services[*service].name) {
+                    map.link(card, *service_card);
+                }
+            }
+        }
+        for (_, index) in claims {
+            let claim = &network.claims[index];
+            let detail: Vec<&str> = [claim.size.as_str(), claim.class.as_str()]
+                .into_iter()
+                .filter(|text| !text.is_empty())
+                .collect();
+            let mut node = object(&claim.name, detail.join(" · "), "persistentvolumeclaim");
+            match claim.phase.as_str() {
+                "Bound" | "" => {}
+                "Lost" => node.flag("Its volume is lost", true),
+                phase => node.flag(format!("{phase}: no volume is attached yet"), true),
+            }
+            if let Some(step) = storage {
+                namespace.claims.push((index, map.push_in(step, node)));
+            }
+        }
+        namespace
+    }
+}
+
+/// The card of the project's own image, with what its Dockerfile should do better.
+fn dockerfile_node(name: &str, dockerfile: &str) -> Node {
+    let mut node = Node::new(
+        Layer::Build,
+        name,
+        "image built from the Dockerfile",
+        Target::File {
+            path: PathBuf::from("Dockerfile"),
+            line: None,
+        },
+    );
+    for (number, line) in dockerfile.lines().enumerate() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if let ["FROM", image, ..] = words.as_slice()
+            && (image.ends_with(":latest") || !image.contains(':'))
+            && !image.contains('@')
+            && *image != "scratch"
+        {
+            node.flag(
+                format!("Base image {image} is not pinned (line {})", number + 1),
+                false,
+            );
+        }
+    }
+    if !dockerfile
+        .lines()
+        .any(|line| line.trim_start().starts_with("USER "))
+    {
+        node.flag("Runs as root: no USER instruction", false);
+    }
+    node.prompt = Some(
+        "Harden the project's Dockerfile: pin the base image, run as a non-root user, and \
+         keep the image small. Explain each change."
+            .to_string(),
+    );
+    node
+}
+
+/// The images the project builds, linked to the jobs that build them. Returns the one of the
+/// root's Dockerfile.
+fn push_images(map: &mut Map, input: &Input, build_jobs: &[usize]) -> Option<usize> {
     let build = map.zone(Layer::Build, "Image", "what the pipeline ships", None);
-    let project_image = input.dockerfile.as_ref().map(|dockerfile| {
-        let mut node = Node::new(
+    let project_image = input
+        .dockerfile
+        .as_ref()
+        .map(|dockerfile| map.push_in(build, dockerfile_node(&input.root_name, dockerfile)));
+    for (name, path) in &input.images {
+        let node = Node::new(
             Layer::Build,
-            input.root_name.clone(),
-            "image built from the Dockerfile",
+            name.clone(),
+            format!("image · {}", path.display()),
             Target::File {
-                path: PathBuf::from("Dockerfile"),
+                path: path.clone(),
                 line: None,
             },
         );
-        for (number, line) in dockerfile.lines().enumerate() {
-            let words: Vec<&str> = line.split_whitespace().collect();
-            if let ["FROM", image, ..] = words.as_slice()
-                && (image.ends_with(":latest") || !image.contains(':'))
-                && !image.contains('@')
-                && *image != "scratch"
-            {
-                node.flag(
-                    format!("Base image {image} is not pinned (line {})", number + 1),
-                    false,
-                );
-            }
+        let index = map.push_in(build, node);
+        for job in build_jobs {
+            map.link(*job, index);
         }
-        if !dockerfile
-            .lines()
-            .any(|line| line.trim_start().starts_with("USER "))
-        {
-            node.flag("Runs as root: no USER instruction", false);
-        }
-        node.prompt = Some(
-            "Harden the project's Dockerfile: pin the base image, run as a non-root user, and \
-             keep the image small. Explain each change."
-                .to_string(),
-        );
-        map.push_in(build, node)
-    });
+    }
     if input.dockerfile.is_some() && !input.dockerignore {
         map.push_in(
             build,
@@ -646,293 +1050,375 @@ pub fn build(input: Input) -> Map {
         map.push_in(build, node);
     }
     if let Some(image) = project_image {
-        for job in &build_jobs {
+        for job in build_jobs {
             map.link(*job, image);
         }
     }
+    project_image
+}
 
-    let charts = (!input.charts.is_empty())
+fn push_charts<'a>(map: &mut Map, project_charts: &'a [Chart]) -> Vec<(&'a Chart, usize)> {
+    let zone = (!project_charts.is_empty())
         .then(|| map.zone(Layer::Build, "Helm charts", "in the project", None));
-    let mut chart_nodes = Vec::new();
-    for chart in &input.charts {
+    project_charts
+        .iter()
+        .map(|chart| {
+            let mut node = Node::new(
+                Layer::Build,
+                chart.name.clone(),
+                format!("chart · {}", chart.version),
+                Target::File {
+                    path: chart.path.clone(),
+                    line: None,
+                },
+            );
+            node.parent = zone;
+            (chart, map.push(node))
+        })
+        .collect()
+}
+
+/// A Terraform network or subnet drawn as a zone.
+struct NetworkZone {
+    card: usize,
+    rank: u8,
+    id: Option<String>,
+}
+
+impl NetworkZone {
+    fn holds(&self, resource: &StateResource) -> bool {
+        self.id
+            .as_ref()
+            .is_some_and(|id| resource.refs.contains(id))
+    }
+}
+
+/// Networks become zones, subnets inside their network. The rest goes inside what it points at.
+fn push_networks(map: &mut Map, zone: usize, resources: &[StateResource]) -> Vec<NetworkZone> {
+    let mut networks: Vec<NetworkZone> = Vec::new();
+    let mut ranked: Vec<(&StateResource, u8)> = resources
+        .iter()
+        .filter_map(|resource| {
+            terraform::network_rank(&resource.kind, &resource.name).map(|rank| (resource, rank))
+        })
+        .collect();
+    ranked.sort_by_key(|(_, rank)| *rank);
+    for (resource, rank) in ranked {
         let mut node = Node::new(
-            Layer::Build,
-            chart.name.clone(),
-            format!("chart · {}", chart.version),
-            Target::File {
-                path: chart.path.clone(),
-                line: None,
+            Layer::Infra,
+            resource
+                .label
+                .clone()
+                .unwrap_or_else(|| resource.name.clone()),
+            if rank == 0 { "network" } else { "subnet" }.to_string() + " · " + &resource.kind,
+            Target::Resource {
+                address: resource.address.clone(),
             },
         );
-        node.parent = charts;
-        chart_nodes.push((chart, map.push(node)));
-    }
-
-    // Configuration and infrastructure: playbooks, machines, the rest of the state.
-    let inventory = input.ansible.as_ref().map(|(inventory, _)| inventory);
-    let mut machine_of_host: Vec<(String, usize)> = Vec::new();
-    let mut machines_without_host = Vec::new();
-    if let Some((resources, facts)) = &input.terraform {
-        let zone = map.zone(Layer::Infra, "Terraform", "what the state manages", None);
-        // Networks become zones, subnets inside their network, the rest inside what it points at.
-        let mut networks: Vec<(usize, u8, Option<String>, Vec<String>)> = Vec::new();
-        let mut ranked: Vec<(&StateResource, u8)> = resources
+        node.zone = true;
+        let parent = networks
             .iter()
-            .filter_map(|resource| {
-                terraform::network_rank(&resource.kind, &resource.name).map(|rank| (resource, rank))
+            .find(|network| network.holds(resource))
+            .map(|network| network.card)
+            .or_else(|| {
+                // A subnet with no visible link goes in the only network there is.
+                let lower: Vec<usize> = networks
+                    .iter()
+                    .filter(|network| network.rank < rank)
+                    .map(|network| network.card)
+                    .collect();
+                (lower.len() == 1).then(|| lower[0])
             })
-            .collect();
-        ranked.sort_by_key(|(_, rank)| *rank);
-        for (resource, rank) in ranked {
-            let mut node = Node::new(
-                Layer::Infra,
-                resource
-                    .label
-                    .clone()
-                    .unwrap_or_else(|| resource.name.clone()),
-                if rank == 0 { "network" } else { "subnet" }.to_string() + " · " + &resource.kind,
-                Target::Resource {
-                    address: resource.address.clone(),
-                },
-            );
-            node.zone = true;
-            let parent = networks
-                .iter()
-                .find(|(_, _, id, _)| id.as_ref().is_some_and(|id| resource.refs.contains(id)))
-                .map(|(index, ..)| *index)
-                .or_else(|| {
-                    // A subnet with no visible link goes in the only network there is.
-                    let lower: Vec<usize> = networks
-                        .iter()
-                        .filter(|(_, network_rank, ..)| *network_rank < rank)
-                        .map(|(index, ..)| *index)
-                        .collect();
-                    (lower.len() == 1).then(|| lower[0])
-                })
-                .unwrap_or(zone);
-            node.parent = Some(parent);
-            let index = map.push(node);
-            networks.push((index, rank, resource.id.clone(), resource.refs.clone()));
-        }
-        let home_of = |resource: &StateResource| {
-            networks
-                .iter()
-                .rev()
-                .find(|(_, _, id, _)| id.as_ref().is_some_and(|id| resource.refs.contains(id)))
-                .map(|(index, ..)| *index)
-                .unwrap_or(zone)
-        };
-        if !facts.remote_backend {
-            map.push_in(
-                zone,
-                Node::ghost(
-                    Layer::Infra,
-                    "Remote state with locking",
-                    "The state lives on one machine: two applies can corrupt it, and losing it \
-                 loses track of the infrastructure.",
-                ),
-            );
-        }
-        if !facts.pinned_version {
-            map.push_in(
-                zone,
-                Node::ghost(
-                    Layer::Infra,
-                    "Pinned Terraform version",
-                    "Without required_version, another Terraform version can rewrite the state.",
-                ),
-            );
-        }
-        for resource in resources {
-            if terraform::network_rank(&resource.kind, &resource.name).is_some() {
-                continue;
-            }
-            let home = home_of(resource);
-            let short = format!("{}.{}", resource.kind, resource.name);
-            if terraform::is_machine(&resource.kind) {
-                let host = inventory.and_then(|inventory| {
-                    inventory.hostvars.keys().find(|host| {
-                        let address = inventory.var_of(host, "ansible_host");
-                        resource.ip.is_some() && address == resource.ip
-                            || Some(host.as_str()) == resource.label.as_deref()
-                            || **host == resource.name
-                    })
-                });
-                let ssh = match (host, inventory) {
-                    (Some(host), Some(inventory)) => inventory.ssh_command(host),
-                    _ => format!(
-                        "ssh {}",
-                        resource.ip.clone().unwrap_or_else(|| resource.name.clone())
-                    ),
-                };
-                let detail = resource
-                    .ip
-                    .clone()
-                    .unwrap_or_else(|| "no address yet".into());
-                let node = Node::new(
-                    Layer::Infra,
-                    resource
-                        .label
-                        .clone()
-                        .unwrap_or_else(|| resource.name.clone()),
-                    format!("{} · {detail}", resource.kind),
-                    Target::Machine {
-                        address: Some(resource.address.clone()),
-                        host: host.cloned(),
-                        ssh,
-                        playbooks: Vec::new(),
-                    },
-                );
-                let index = map.push_in(home, node);
-                match host {
-                    Some(host) => machine_of_host.push((host.clone(), index)),
-                    None => machines_without_host.push(index),
-                }
-            } else {
-                let mut node = Node::new(
-                    Layer::Infra,
-                    resource.name.clone(),
-                    match &resource.module {
-                        Some(module) => format!("{} · {module}", resource.kind),
-                        None => resource.kind.clone(),
-                    },
-                    Target::Resource {
-                        address: resource.address.clone(),
-                    },
-                );
-                if terraform::is_stateful(&resource.kind) && !facts.protected.contains(&short) {
-                    node.flag(
-                        "Holds data but has no prevent_destroy: one plan can delete it",
-                        false,
-                    );
-                    node.prompt = Some(format!(
-                        "Protect the Terraform resource {} against accidental destruction \
-                         (lifecycle prevent_destroy) and explain the trade-off.",
-                        resource.address
-                    ));
-                }
-                map.push_in(home, node);
-            }
-        }
+            .unwrap_or(zone);
+        node.parent = Some(parent);
+        networks.push(NetworkZone {
+            card: map.push(node),
+            rank,
+            id: resource.id.clone(),
+        });
     }
+    networks
+}
 
-    if let Some((inventory, playbooks)) = &input.ansible {
-        // Hosts that no Terraform machine stands for get their own card, in their group.
-        let servers = map.zone(Layer::Infra, "Servers", "Ansible inventory", None);
-        let mut group_zones: Vec<(String, usize)> = Vec::new();
-        let ansible_zone = map.zone(Layer::Config, "Ansible", "configures the servers", None);
-        for host in inventory.hostvars.keys() {
-            if machine_of_host.iter().any(|(known, _)| known == host) {
-                continue;
-            }
-            let group = inventory
-                .groups
-                .iter()
-                .find(|(name, hosts)| name != "all" && name != "ungrouped" && hosts.contains(host))
-                .map(|(name, _)| name.clone())
-                .unwrap_or_else(|| "ungrouped".to_string());
-            let group_zone = match group_zones.iter().find(|(name, _)| *name == group) {
-                Some((_, zone)) => *zone,
-                None => {
-                    let zone = map.zone(Layer::Infra, &group, "group", Some(servers));
-                    group_zones.push((group, zone));
-                    zone
-                }
-            };
-            let node = Node::new(
-                Layer::Infra,
-                host.clone(),
-                format!("server · {}", inventory.address(host)),
-                Target::Machine {
-                    address: None,
-                    host: Some(host.clone()),
-                    ssh: inventory.ssh_command(host),
-                    playbooks: Vec::new(),
-                },
-            );
-            let index = map.push_in(group_zone, node);
-            machine_of_host.push((host.clone(), index));
-        }
-        let mut configured = Vec::new();
-        for (path, hosts) in playbooks {
-            let targeted = inventory.targeted(hosts);
-            let mut node = Node::new(
-                Layer::Config,
-                path.clone(),
-                match targeted.len() {
-                    1 => "1 host".to_string(),
-                    count => format!("{count} hosts"),
-                },
-                Target::Playbook { path: path.clone() },
-            );
-            if targeted.is_empty() {
-                node.mark_removable(
-                    format!("Targets {} but no inventory host matches", hosts.join(", ")),
-                    Some(format!(
-                        "The Ansible playbook {path} targets no host of the inventory. Check \
-                         whether it is dead code: if so remove it, otherwise fix its hosts \
-                         pattern. Explain your conclusion."
-                    )),
-                );
-            }
-            let index = map.push_in(ansible_zone, node);
-            for host in &targeted {
-                if let Some((_, machine)) = machine_of_host.iter().find(|(known, _)| known == host)
-                {
-                    map.link(index, *machine);
-                    configured.push(*machine);
-                    if let Target::Machine { playbooks, .. } = &mut map.nodes[*machine].target {
-                        playbooks.push(path.clone());
-                    }
-                }
-            }
-            if source.contains("ansible") {
-                for job in &deploy_jobs {
-                    map.link(*job, index);
-                }
-            }
-        }
-        for (_, machine) in &machine_of_host {
-            if !configured.contains(machine) {
-                map.nodes[*machine].flag("No playbook configures it", false);
-            }
-        }
-        for machine in &machines_without_host {
-            map.nodes[*machine].flag("Not in the Ansible inventory: nothing configures it", false);
-        }
-    } else if !machines_without_host.is_empty() {
-        let config = map.zone(Layer::Config, "Configuration", "", None);
+/// The card of a machine of the state, and the inventory host that stands for the same one.
+fn machine_node(resource: &StateResource, inventory: Option<&Inventory>) -> (Node, Option<String>) {
+    let host = inventory.and_then(|inventory| {
+        inventory.hostvars.keys().find(|host| {
+            let address = inventory.var_of(host, "ansible_host");
+            resource.ip.is_some() && address == resource.ip
+                || Some(host.as_str()) == resource.label.as_deref()
+                || **host == resource.name
+        })
+    });
+    let ssh = match (host, inventory) {
+        (Some(host), Some(inventory)) => inventory.ssh_command(host),
+        _ => format!(
+            "ssh {}",
+            resource.ip.clone().unwrap_or_else(|| resource.name.clone())
+        ),
+    };
+    let detail = resource
+        .ip
+        .clone()
+        .unwrap_or_else(|| "no address yet".into());
+    let node = Node::new(
+        Layer::Infra,
+        resource
+            .label
+            .clone()
+            .unwrap_or_else(|| resource.name.clone()),
+        format!("{} · {detail}", resource.kind),
+        Target::Machine {
+            address: Some(resource.address.clone()),
+            host: host.cloned(),
+            ssh,
+            playbooks: Vec::new(),
+        },
+    );
+    (node, host.cloned())
+}
+
+fn resource_node(resource: &StateResource, facts: &ConfigFacts) -> Node {
+    let short = format!("{}.{}", resource.kind, resource.name);
+    let mut node = Node::new(
+        Layer::Infra,
+        resource.name.clone(),
+        match &resource.module {
+            Some(module) => format!("{} · {module}", resource.kind),
+            None => resource.kind.clone(),
+        },
+        Target::Resource {
+            address: resource.address.clone(),
+        },
+    );
+    if terraform::is_stateful(&resource.kind) && !facts.protected.contains(&short) {
+        node.flag(
+            "Holds data but has no prevent_destroy: one plan can delete it",
+            false,
+        );
+        node.prompt = Some(format!(
+            "Protect the Terraform resource {} against accidental destruction \
+             (lifecycle prevent_destroy) and explain the trade-off.",
+            resource.address
+        ));
+    }
+    node
+}
+
+/// The machines on the map, for the playbooks to point at.
+#[derive(Default)]
+struct Machines {
+    /// `(inventory host, card)`.
+    of_host: Vec<(String, usize)>,
+    without_host: Vec<usize>,
+}
+
+fn push_terraform(
+    map: &mut Map,
+    resources: &[StateResource],
+    facts: &ConfigFacts,
+    inventory: Option<&Inventory>,
+) -> Machines {
+    let zone = map.zone(Layer::Infra, "Terraform", "what the state manages", None);
+    let networks = push_networks(map, zone, resources);
+    if !facts.remote_backend {
         map.push_in(
-            config,
+            zone,
             Node::ghost(
-                Layer::Config,
-                "Configuration management",
-                "Terraform creates machines but nothing configures them in a repeatable way.",
+                Layer::Infra,
+                "Remote state with locking",
+                "The state lives on one machine: two applies can corrupt it, and losing it \
+                 loses track of the infrastructure.",
             ),
         );
     }
+    if !facts.pinned_version {
+        map.push_in(
+            zone,
+            Node::ghost(
+                Layer::Infra,
+                "Pinned Terraform version",
+                "Without required_version, another Terraform version can rewrite the state.",
+            ),
+        );
+    }
+    let mut machines = Machines::default();
+    for resource in resources {
+        if terraform::network_rank(&resource.kind, &resource.name).is_some() {
+            continue;
+        }
+        let home = networks
+            .iter()
+            .rev()
+            .find(|network| network.holds(resource))
+            .map_or(zone, |network| network.card);
+        if !terraform::is_machine(&resource.kind) {
+            map.push_in(home, resource_node(resource, facts));
+            continue;
+        }
+        let (node, host) = machine_node(resource, inventory);
+        let index = map.push_in(home, node);
+        match host {
+            Some(host) => machines.of_host.push((host, index)),
+            None => machines.without_host.push(index),
+        }
+    }
+    machines
+}
 
-    // Runtime: containers, workloads, releases.
-    let image_matches = |image: &str| {
-        let image = image.to_lowercase();
-        let own = !input.root_name.is_empty() && image.contains(&input.root_name.to_lowercase());
-        let chart = input
-            .chart_image
-            .as_ref()
-            .is_some_and(|repository| image.contains(&repository.to_lowercase()));
-        own || chart
+/// Hosts that no Terraform machine stands for get their own card, in their group.
+fn push_servers(map: &mut Map, servers: usize, inventory: &Inventory, machines: &mut Machines) {
+    let mut group_zones: Vec<(String, usize)> = Vec::new();
+    for host in inventory.hostvars.keys() {
+        if machines.of_host.iter().any(|(known, _)| known == host) {
+            continue;
+        }
+        let group = inventory
+            .groups
+            .iter()
+            .find(|(name, hosts)| name != "all" && name != "ungrouped" && hosts.contains(host))
+            .map(|(name, _)| name.clone())
+            .unwrap_or_else(|| "ungrouped".to_string());
+        let group_zone = match group_zones.iter().find(|(name, _)| *name == group) {
+            Some((_, zone)) => *zone,
+            None => {
+                let zone = map.zone(Layer::Infra, &group, "group", Some(servers));
+                group_zones.push((group, zone));
+                zone
+            }
+        };
+        let node = Node::new(
+            Layer::Infra,
+            host.clone(),
+            format!("server · {}", inventory.address(host)),
+            Target::Machine {
+                address: None,
+                host: Some(host.clone()),
+                ssh: inventory.ssh_command(host),
+                playbooks: Vec::new(),
+            },
+        );
+        let index = map.push_in(group_zone, node);
+        machines.of_host.push((host.clone(), index));
+    }
+}
+
+fn push_ansible(
+    map: &mut Map,
+    inventory: &Inventory,
+    playbooks: &[(String, Vec<String>)],
+    mut machines: Machines,
+    deploy_jobs: &[usize],
+) {
+    let servers = map.zone(Layer::Infra, "Servers", "Ansible inventory", None);
+    let ansible_zone = map.zone(Layer::Config, "Ansible", "configures the servers", None);
+    push_servers(map, servers, inventory, &mut machines);
+    let mut configured = Vec::new();
+    for (path, hosts) in playbooks {
+        let targeted = inventory.targeted(hosts);
+        let mut node = Node::new(
+            Layer::Config,
+            path.clone(),
+            match targeted.len() {
+                1 => "1 host".to_string(),
+                count => format!("{count} hosts"),
+            },
+            Target::Playbook { path: path.clone() },
+        );
+        if targeted.is_empty() {
+            node.mark_removable(
+                format!("Targets {} but no inventory host matches", hosts.join(", ")),
+                Some(format!(
+                    "The Ansible playbook {path} targets no host of the inventory. Check \
+                     whether it is dead code: if so remove it, otherwise fix its hosts \
+                     pattern. Explain your conclusion."
+                )),
+            );
+        }
+        let index = map.push_in(ansible_zone, node);
+        for host in &targeted {
+            if let Some((_, machine)) = machines.of_host.iter().find(|(known, _)| known == host) {
+                map.link(index, *machine);
+                configured.push(*machine);
+                if let Target::Machine { playbooks, .. } = &mut map.nodes[*machine].target {
+                    playbooks.push(path.clone());
+                }
+            }
+        }
+        for job in deploy_jobs {
+            map.link(*job, index);
+        }
+    }
+    for (_, machine) in &machines.of_host {
+        if !configured.contains(machine) {
+            map.nodes[*machine].flag("No playbook configures it", false);
+        }
+    }
+    for machine in &machines.without_host {
+        map.nodes[*machine].flag("Not in the Ansible inventory: nothing configures it", false);
+    }
+}
+
+/// The image comes from the project: its own name, or one of its charts.
+fn is_project_image(input: &Input, image: &str) -> bool {
+    let image = image.to_lowercase();
+    let own = !input.root_name.is_empty() && image.contains(&input.root_name.to_lowercase());
+    let chart = input
+        .chart_images
+        .iter()
+        .any(|repository| image.contains(&repository.to_lowercase()));
+    own || chart
+}
+
+fn push_containers(
+    map: &mut Map,
+    input: &Input,
+    computer: Option<usize>,
+    project_image: Option<usize>,
+) {
+    let volumes: BTreeSet<&str> = input
+        .container_links
+        .iter()
+        // Those of containers left out of the map stay out too.
+        .filter(|(name, ..)| {
+            input
+                .containers
+                .iter()
+                .any(|container| container.0 == *name)
+        })
+        .flat_map(|(_, volumes, _)| volumes)
+        .map(String::as_str)
+        .collect();
+    // With volumes, the containers are the first of two steps.
+    let (containers_zone, volumes_zone) = match computer.filter(|_| !volumes.is_empty()) {
+        Some(zone) => {
+            let step = |map: &mut Map, title: &str| {
+                let step = map.zone(Layer::Runtime, title, "", Some(zone));
+                map.nodes[step].step = true;
+                step
+            };
+            (Some(step(map, "Containers")), Some(step(map, "Volumes")))
+        }
+        None => (computer, None),
     };
-    let mut runtime_images = Vec::new();
-    let computer = (!input.containers.is_empty())
-        .then(|| map.zone(Layer::Runtime, "This computer", "containers", None));
-    let cluster = (!input.workloads.is_empty() || !input.releases.is_empty())
-        .then(|| map.zone(Layer::Runtime, "Kubernetes", "current context", None));
-    let mut namespaces: Vec<(String, usize)> = Vec::new();
+    let mut volume_cards: BTreeMap<&str, usize> = BTreeMap::new();
+    for volume in &volumes {
+        if let Some(zone) = volumes_zone {
+            let node = Node::new(Layer::Runtime, *volume, "volume", Target::None);
+            volume_cards.insert(*volume, map.push_in(zone, node));
+        }
+    }
     for (name, state, status, image) in &input.containers {
+        let links = input.container_links.iter().find(|link| link.0 == *name);
+        let networks = links
+            .map(|(_, _, networks)| networks.join(", "))
+            .filter(|networks| !networks.is_empty())
+            .map(|networks| format!(" · on {networks}"))
+            .unwrap_or_default();
         let mut node = Node::new(
             Layer::Runtime,
             name.clone(),
-            format!("container · {image}"),
+            format!("container · {image}{networks}"),
             Target::Container { name: name.clone() },
         );
         if state == "exited" || state == "created" {
@@ -942,72 +1428,107 @@ pub fn build(input: Input) -> Map {
         } else if state == "restarting" {
             node.flag("Restarts in a loop", true);
         }
-        let index = match computer {
+        let index = match containers_zone {
             Some(zone) => map.push_in(zone, node),
             None => map.push(node),
         };
-        runtime_images.push(image.clone());
+        for volume in links.iter().flat_map(|(_, volumes, _)| volumes) {
+            if let Some(card) = volume_cards.get(volume.as_str()) {
+                map.link(index, *card);
+            }
+        }
         if let Some(image_node) = project_image
-            && image_matches(image)
+            && is_project_image(input, image)
         {
             map.link(image_node, index);
         }
     }
-    for workload in &input.workloads {
-        let namespace = match namespaces
-            .iter()
-            .find(|(name, _)| name.as_str() == workload.namespace.as_ref() as &str)
-        {
-            Some((_, zone)) => *zone,
-            None => {
-                let zone = map.zone(
-                    Layer::Runtime,
-                    workload.namespace.as_ref(),
-                    "namespace",
-                    cluster,
-                );
-                namespaces.push((workload.namespace.to_string(), zone));
-                zone
-            }
-        };
-        let mut node = Node::new(
-            Layer::Runtime,
-            workload.name.to_string(),
-            format!(
-                "{} · {} · {}/{} ready",
-                workload.kind.resource(),
-                workload.namespace,
-                workload.ready,
-                workload.desired
-            ),
-            Target::Workload {
-                namespace: workload.namespace.to_string(),
-                resource: format!("{}/{}", workload.kind.resource(), workload.name),
-            },
+}
+
+fn workload_node(workload: &Workload) -> Node {
+    let mut node = Node::new(
+        Layer::Runtime,
+        workload.name.to_string(),
+        format!(
+            "{} · {} · {}/{} ready",
+            workload.kind.resource(),
+            workload.namespace,
+            workload.ready,
+            workload.desired
+        ),
+        Target::Workload {
+            namespace: workload.namespace.to_string(),
+            resource: format!("{}/{}", workload.kind.resource(), workload.name),
+        },
+    );
+    if workload.desired > 0 && workload.ready == 0 {
+        node.flag("No replica is ready", true);
+    } else if workload.ready < workload.desired {
+        node.flag(
+            format!("{} of {} replicas ready", workload.ready, workload.desired),
+            false,
         );
-        if workload.desired > 0 && workload.ready == 0 {
-            node.flag("No replica is ready", true);
-        } else if workload.ready < workload.desired {
-            node.flag(
-                format!("{} of {} replicas ready", workload.ready, workload.desired),
-                false,
-            );
-        }
-        let index = map.push_in(namespace, node);
-        if let Some(image) = &workload.image {
-            runtime_images.push(image.clone());
-            if let Some(image_node) = project_image
-                && image_matches(image)
-            {
-                map.link(image_node, index);
+    }
+    node
+}
+
+fn push_workloads(
+    map: &mut Map,
+    input: &Input,
+    cluster: Option<usize>,
+    project_image: Option<usize>,
+    deploy_jobs: &[usize],
+) {
+    let network = input.network.clone().unwrap_or_default();
+    let mut namespaces: Vec<Namespace> = Vec::new();
+    for workload in &input.workloads {
+        let known = namespaces
+            .iter()
+            .position(|namespace| namespace.name == workload.namespace.as_ref() as &str);
+        let position = known.unwrap_or_else(|| {
+            namespaces.push(Namespace::new(
+                map,
+                cluster,
+                workload.namespace.as_ref(),
+                &network,
+                &input.workloads,
+            ));
+            namespaces.len() - 1
+        });
+        let namespace = &namespaces[position];
+        let index = map.push_in(namespace.apps, workload_node(workload));
+        for (service, card) in &namespace.services {
+            if network.services[*service].leads_to(workload) {
+                map.link(*card, index);
             }
         }
-        if source.contains("kubectl") {
-            for job in &deploy_jobs {
-                map.link(*job, index);
+        for (claim, card) in &namespace.claims {
+            if network.claims[*claim].is_mounted_by(workload) {
+                map.link(index, *card);
             }
+        }
+        if let Some(image_node) = project_image
+            && workload
+                .image
+                .as_ref()
+                .is_some_and(|image| is_project_image(input, image))
+        {
+            map.link(image_node, index);
+        }
+        for job in deploy_jobs {
+            map.link(*job, index);
         }
     }
+}
+
+fn push_releases(
+    map: &mut Map,
+    input: &Input,
+    cluster: Option<usize>,
+    project_image: Option<usize>,
+    charts: &[(&Chart, usize)],
+    deploy_jobs: &[usize],
+) {
     let helm = (!input.releases.is_empty())
         .then(|| map.zone(Layer::Runtime, "Helm releases", "", cluster));
     for Release {
@@ -1035,31 +1556,40 @@ pub fn build(input: Input) -> Map {
             Some(zone) => map.push_in(zone, node),
             None => map.push(node),
         };
-        runtime_images.push(chart.clone());
-        for (project_chart, node) in &chart_nodes {
+        for (project_chart, node) in charts {
             if is_release_of(chart, &project_chart.name) {
                 map.link(*node, index);
             }
         }
-        if source.contains("helm") {
-            for job in &deploy_jobs {
-                map.link(*job, index);
-            }
+        for job in deploy_jobs {
+            map.link(*job, index);
         }
         if let Some(image_node) = project_image
-            && input.chart_image.is_some()
+            && !input.chart_images.is_empty()
         {
             map.link(image_node, index);
         }
     }
+}
+
+fn push_missing_monitoring(map: &mut Map, input: &Input, zone: Option<usize>) {
     let runs_something = input
         .containers
         .iter()
         .any(|(_, state, _, _)| state == "running")
         || !input.workloads.is_empty()
         || !input.releases.is_empty();
-    let monitored = runtime_images
+    let monitored = input
+        .containers
         .iter()
+        .map(|(_, _, _, image)| image)
+        .chain(
+            input
+                .workloads
+                .iter()
+                .filter_map(|workload| workload.image.as_ref()),
+        )
+        .chain(input.releases.iter().map(|release| &release.chart))
         .chain(map.nodes.iter().map(|node| &node.title))
         .any(|text| {
             MONITORING
@@ -1067,9 +1597,7 @@ pub fn build(input: Input) -> Map {
                 .any(|tool| text.to_lowercase().contains(tool))
         });
     if runs_something && !monitored {
-        let zone = cluster
-            .or(computer)
-            .unwrap_or_else(|| map.zone(Layer::Runtime, "Runtime", "", None));
+        let zone = zone.unwrap_or_else(|| map.zone(Layer::Runtime, "Runtime", "", None));
         map.push_in(
             zone,
             Node::ghost(
@@ -1079,17 +1607,95 @@ pub fn build(input: Input) -> Map {
             ),
         );
     }
+}
+
+pub fn build(input: Input) -> Map {
+    let mut map = Map::default();
+    let source = input
+        .pipeline
+        .as_ref()
+        .map(|(pipeline, _)| pipeline.source.to_lowercase())
+        .unwrap_or_default();
+
+    // Code & CI: one card per job, ghosts for what the DevSecOps audit misses.
+    let mut build_jobs = Vec::new();
+    let mut deploy_jobs = Vec::new();
+    let ci = map.zone(Layer::Ci, "Pipeline", "step by step", None);
+    match &input.pipeline {
+        Some((pipeline, checks)) => {
+            (build_jobs, deploy_jobs) = push_pipeline(&mut map, ci, pipeline, checks);
+        }
+        None => {
+            map.push_in(
+                ci,
+                Node::ghost(
+                    Layer::Ci,
+                    "CI pipeline",
+                    "Nothing tests or builds the project on each push.",
+                ),
+            );
+        }
+    }
+    // The jobs that deploy with `tool`, as far as the text of the pipeline tells.
+    let deployed_with = |tool: &str| -> &[usize] {
+        if source.contains(tool) {
+            &deploy_jobs
+        } else {
+            &[]
+        }
+    };
+
+    let project_image = push_images(&mut map, &input, &build_jobs);
+    let charts = push_charts(&mut map, &input.charts);
+
+    let inventory = input.ansible.as_ref().map(|(inventory, _)| inventory);
+    let machines = match &input.terraform {
+        Some((resources, facts)) => push_terraform(&mut map, resources, facts, inventory),
+        None => Machines::default(),
+    };
+    if let Some((inventory, playbooks)) = &input.ansible {
+        let deploy_jobs = deployed_with("ansible");
+        push_ansible(&mut map, inventory, playbooks, machines, deploy_jobs);
+    } else if !machines.without_host.is_empty() {
+        let config = map.zone(Layer::Config, "Configuration", "", None);
+        map.push_in(
+            config,
+            Node::ghost(
+                Layer::Config,
+                "Configuration management",
+                "Terraform creates machines but nothing configures them in a repeatable way.",
+            ),
+        );
+    }
+
+    let computer = (!input.containers.is_empty())
+        .then(|| map.zone(Layer::Runtime, "This computer", "containers", None));
+    let cluster = (!input.workloads.is_empty() || !input.releases.is_empty())
+        .then(|| map.zone(Layer::Runtime, "Kubernetes", "current context", None));
+    push_containers(&mut map, &input, computer, project_image);
+    push_workloads(
+        &mut map,
+        &input,
+        cluster,
+        project_image,
+        deployed_with("kubectl"),
+    );
+    push_releases(
+        &mut map,
+        &input,
+        cluster,
+        project_image,
+        &charts,
+        deployed_with("helm"),
+    );
+    push_missing_monitoring(&mut map, &input, cluster.or(computer));
     map
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        ansible::parse_inventory,
-        pipeline::{Job, Provider},
-        probes::WorkloadKind,
-    };
+    use crate::{ansible::parse_inventory, probes::WorkloadKind};
 
     fn job(name: &str, role: Role) -> Job {
         Job {
@@ -1142,6 +1748,7 @@ mod tests {
             pipeline: Some((pipeline, checks)),
             dockerfile: Some("FROM node:latest\nCMD node app.js\n".into()),
             dockerignore: false,
+            images: vec![("shop-worker".into(), "worker/Dockerfile".into())],
             containers: vec![
                 (
                     "shop-web".into(),
@@ -1173,6 +1780,8 @@ mod tests {
                 ],
             )),
             workloads: vec![Workload {
+                labels: Default::default(),
+                claims: Vec::new(),
                 kind: WorkloadKind::Deployment,
                 namespace: "default".into(),
                 name: "api".into(),
@@ -1184,9 +1793,11 @@ mod tests {
                 created: None,
                 release: None,
             }],
+            network: None,
+            container_links: Vec::new(),
             releases: vec![release("shop", "shop-0.1.0", "failed")],
             charts: Vec::new(),
-            chart_image: None,
+            chart_images: Vec::new(),
         }
     }
 
@@ -1371,6 +1982,106 @@ mod tests {
             offset_to_focus(&rects[1..], &[true], (60., 30.)),
             (-1000., -600.)
         );
+    }
+
+    #[test]
+    fn a_pipeline_is_a_chain_of_steps_from_left_to_right() {
+        let mut jobs: Vec<Job> = (0..7)
+            .map(|index| job(&format!("test {index}"), Role::Test))
+            .collect();
+        jobs.push(job("image", Role::Build));
+        let pipeline = Pipeline {
+            provider: Provider::GitLab,
+            columns: vec!["test".into(), "build".into()],
+            layout: vec![(0..7).collect(), vec![7]],
+            jobs,
+            edges: vec![(0, 7)],
+            source: String::new(),
+        };
+        let map = build(Input {
+            pipeline: Some((pipeline, Vec::new())),
+            ..Input::default()
+        })
+        .view(true, true);
+        let find = |title: &str| {
+            map.nodes
+                .iter()
+                .position(|node| node.title == title)
+                .unwrap_or_else(|| panic!("no {title}"))
+        };
+        let (test, build) = (find("test"), find("build"));
+        assert!(map.edges.contains(&(test, build)));
+        assert!(map.edges.contains(&(find("test 0"), find("image"))));
+        // Four jobs stay, the three others are one card.
+        assert_eq!(
+            map.nodes[find("3 more jobs")].detail,
+            "test 4, test 5, test 6"
+        );
+
+        let (rects, ..) = map.layout(Metrics {
+            card_w: 200.,
+            card_h: 70.,
+            gap: 10.,
+            header: 30.,
+            zone_gap: 20.,
+            row_gap: 100.,
+            padding: 20.,
+            arc_room: 50.,
+            columns: 2,
+        });
+        assert_eq!(rects[test].y, rects[build].y);
+        assert!(rects[build].x > rects[test].x + rects[test].w);
+        assert_eq!(rects[find("test 0")].x, rects[find("test 1")].x);
+    }
+
+    #[test]
+    fn a_namespace_shows_the_way_from_the_ingress_to_the_volume() {
+        let mut input = input();
+        input.workloads[0].labels = [("app".to_string(), "api".to_string())].into();
+        input.workloads[0].claims = vec!["data-api-*".into()];
+        input.network = crate::kube_network::parse(crate::kube_network::tests::NETWORK).ok();
+        let map = build(input);
+        let card = |resource: &str| {
+            map.nodes
+                .iter()
+                .position(|node| match &node.target {
+                    Target::Workload { resource: own, .. }
+                    | Target::ClusterObject { resource: own, .. } => own == resource,
+                    _ => false,
+                })
+                .unwrap_or_else(|| panic!("no {resource}"))
+        };
+        let service = card("service/api");
+        let workload = card("deployment/api");
+        let volume = card("persistentvolumeclaim/data-api-0");
+        assert!(map.edges.contains(&(card("ingress/web"), service)));
+        assert!(map.edges.contains(&(service, workload)));
+        assert!(map.edges.contains(&(workload, volume)));
+        assert_eq!(
+            map.nodes[card("ingress/web")].reasons,
+            ["Sends to the service missing, which does not exist"]
+        );
+        assert_eq!(
+            map.nodes[card("service/idle")].reasons,
+            ["No ready pod answers behind it"]
+        );
+        // Neither another namespace nor a claim that no workload mounts.
+        assert!(!map.nodes.iter().any(|node| node.title == "other"));
+        assert!(!map.nodes.iter().any(|node| node.title == "data-api-old"));
+    }
+
+    #[test]
+    fn containers_lead_to_their_volumes() {
+        let mut input = input();
+        input.container_links = vec![(
+            "shop-web".into(),
+            vec!["uploads".into()],
+            vec!["front".into()],
+        )];
+        let map = build(input);
+        let (container, node) = find(&map, "shop-web");
+        assert!(node.detail.ends_with("on front"));
+        assert!(map.edges.contains(&(container, find(&map, "uploads").0)));
     }
 
     #[test]

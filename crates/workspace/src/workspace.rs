@@ -15,6 +15,7 @@ pub mod path_list {
 }
 pub mod path_link;
 mod persistence;
+mod project_tabs;
 pub mod searchable;
 pub mod security_modal;
 pub mod shared_screen;
@@ -2111,9 +2112,8 @@ impl Workspace {
             .root::<MultiWorkspace>()
             .flatten()
             .map(|mw| mw.downgrade());
-        let status_bar = cx.new(|cx| {
-            StatusBar::new(&center_pane, multi_workspace.clone(), window, cx)
-        });
+        let status_bar =
+            cx.new(|cx| StatusBar::new(&center_pane, multi_workspace.clone(), window, cx));
 
         let session_id = app_state.session.read(cx).id().to_owned();
 
@@ -2845,7 +2845,10 @@ impl Workspace {
 
         if position.axis() == Axis::Horizontal
             && use_flex
-            && let Some(flex) = size_state.flex.or_else(|| self.default_dock_flex(position))
+            && let Some(flex) = size_state
+                .flex
+                .or_else(|| panel.initial_size_state(window, cx).flex)
+                .or_else(|| self.default_dock_flex(position))
         {
             let workspace_width = self.bounds.size.width;
             if workspace_width <= Pixels::ZERO {
@@ -2924,7 +2927,10 @@ impl Workspace {
             .stored_panel_size_state(panel.as_ref())
             .unwrap_or_default();
         if size_state.flex.is_none() && panel.has_flexible_size(window, cx) {
-            size_state.flex = self.default_dock_flex(opposite_position);
+            size_state.flex = panel
+                .initial_size_state(window, cx)
+                .flex
+                .or_else(|| self.default_dock_flex(opposite_position));
         }
         Some((panel.clone(), size_state))
     }
@@ -9205,6 +9211,7 @@ impl Workspace {
                 let flex_grow = if use_flexible {
                     size_state
                         .and_then(|state| state.flex)
+                        .or_else(|| panel.initial_size_state(window, cx).flex)
                         .or_else(|| self.default_dock_flex(position))
                 } else {
                     None
@@ -10252,9 +10259,9 @@ impl WorkspaceError for db::FileDbFailure {
 
     fn secondary_message(&self) -> Option<SharedString> {
         match self {
-            Self::NewerVersion => {
-                Some("Update Atelier to restore your workspace; until then, nothing is saved.".into())
-            }
+            Self::NewerVersion => Some(
+                "Update Atelier to restore your workspace; until then, nothing is saved.".into(),
+            ),
             Self::Other => None,
         }
     }
@@ -10348,6 +10355,13 @@ impl Render for Workspace {
         if FIRST_PAINT.swap(false, std::sync::atomic::Ordering::Relaxed) {
             log::info!("Rendered first frame");
         }
+
+        let project_tabs = self
+            .multi_workspace()
+            .and_then(|multi_workspace| multi_workspace.upgrade())
+            .and_then(|multi_workspace| {
+                project_tabs::render(&multi_workspace, &self.project_group_key(cx), cx)
+            });
 
         let pad_center_pane = self.centered_layout
             && self.center.panes().len() == 1
@@ -10448,6 +10462,7 @@ impl Render for Workspace {
                 )
             })
             .children(self.window_tabs_item.clone())
+            .children(project_tabs)
             .on_modifiers_changed(move |_, _, cx| {
                 for &id in &notification_entities {
                     cx.notify(id);
