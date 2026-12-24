@@ -1,209 +1,137 @@
 ---
 name: gitlab-ci-guide
-description: Use when working with GitLab CI/CD pipelines, stages, jobs, runners, artifacts, environments and Auto DevOps. Triggers on "GitLab CI", "gitlab-ci.yml", "GitLab pipeline", "GitLab runner", "GitLab CD".
+description: GitLab CI/CD pipelines. Use for .gitlab-ci.yml jobs, rules, needs, cache, artifacts, runners, components, environments, review apps, OIDC tokens. Triggers on "GitLab CI", ".gitlab-ci.yml", "GitLab runner", "GitLab pipeline".
 ---
 
-# GitLab CI/CD Guide
+# GitLab CI guide
 
-## 1. Design the pipeline structure
-
-Define the stages in logical execution order. Jobs in the same stage run in parallel; `needs:` breaks this constraint for a DAG.
+## Base pipeline
 
 ```yaml
-stages:
-  - build
-  - test
-  - analyze
-  - deploy
-```
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
 
-**Splitting criteria:**
-- One stage = one responsibility (do not mix build and test).
-- If a job must start before its stage ends, use `needs:` (DAG).
-- Limit to 6-7 stages max, beyond that, refactor into child pipelines.
+stages: [build, test, deploy]
 
-## 2. Write the jobs
+default:
+  image: node:24-alpine
+  interruptible: true
+  timeout: 15 minutes
 
-Minimal structure of a reference job:
-
-```yaml
 build:app:
   stage: build
-  image: node:22-alpine
-  before_script:
-    - npm ci --cache .npm --prefer-offline
   script:
+    - npm ci --cache .npm --prefer-offline
     - npm run build
-  artifacts:
-    paths:
-      - dist/
-    expire_in: 1 day
   cache:
-    key:
-      files:
-        - package-lock.json
-    paths:
-      - .npm/
-```
+    key: { files: [package-lock.json] }
+    paths: [.npm/]
+  artifacts:
+    paths: [dist/]
+    expire_in: 1 day
 
-**Execution rules, prefer `rules:` over `only/except`**:
+test:unit:
+  stage: test
+  needs: []
+  script:
+    - npm ci --cache .npm --prefer-offline
+    - npm test
+  artifacts:
+    when: always
+    reports: { junit: junit.xml }
+    expire_in: 7 days
 
-```yaml
 deploy:production:
   stage: deploy
+  needs: [build:app, test:unit]
+  interruptible: false
+  resource_group: production
+  script: ./scripts/deploy.sh
+  environment: { name: production, url: "https://app.example.com" }
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       when: manual
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      when: never
-  environment:
-    name: production
-    url: https://app.example.com
+      allow_failure: true
 ```
 
-## 3. Manage the runners
+- `workflow:rules` avoids the double pipeline, one for the branch and one for the merge request.
+- `resource_group` runs one deployment at a time. `interruptible: false` stops a new push from cutting it halfway.
+- Cache speeds up and may be missing. Artifacts carry results between jobs. Never pass a build result by cache.
+- Cache `.npm/`, not `node_modules/`: `npm ci` deletes that folder.
 
-| Type | Use case | Key config |
-|------|------------|------------|
-| Shared runners | Standard CI, public projects | Empty tags or `saas-linux-*` |
-| Group runners | Team sharing infra secrets | `group_runners_enabled: true` |
-| Project runners | Internal network access, GPU, Windows | Runner registered with a dedicated tag |
-
-**Register a runner (GitLab 17+):**
-```bash
-gitlab-runner register \
-  --url https://gitlab.example.com \
-  --token $RUNNER_TOKEN \
-  --executor docker \
-  --docker-image alpine:latest \
-  --tag-list "docker,linux,build"
-```
-
-**Auto-scaling (on-premise):** use the **GitLab Runner Autoscaler** (Fleeting + Taskscaler), with the AWS EC2, Google Compute Engine or Azure plugins. For Kubernetes: the official runner Helm chart.
-
-> The old `executor = "docker+machine"` has been deprecated since GitLab 17.5 and will be removed in 20.0 (May 2027): Docker abandoned Docker Machine, the component it relied on. The `config.toml` configurations found online still use it heavily.
-
-## 4. Cache and artifacts
+## Reuse
 
 ```yaml
-# Cache shared between branches, key on the lock file
-cache:
-  key:
-    files:
-      - yarn.lock
-  paths:
-    - node_modules/
-  policy: pull-push   # pull-push by default; "pull" for read-only jobs
+include:
+  - component: $CI_SERVER_FQDN/platform/components/docker-build@1.4.0
+    inputs: { stage: build }
+  - project: platform/ci-templates
+    ref: 8f3c1e2a9b7d4c5e6f708192a3b4c5d6e7f80912
+    file: /templates/deploy.yml
 
-# Test coverage artifact
-test:unit:
-  script: pytest --cov=src --cov-report=xml
-  artifacts:
-    reports:
-      coverage_report:
-        coverage_format: cobertura
-        path: coverage.xml
-    expire_in: 7 days
-```
-
-**Rule:** always set `expire_in` on artifacts, without it, GitLab keeps them by default according to the instance config (can fill up the storage).
-
-**`dependencies: []`** on deployment jobs to avoid downloading useless artifacts.
-
-## 5. Advanced pipelines
-
-### DAG with `needs:`
-```yaml
-test:unit:
-  stage: test
-  needs: [build:app]   # starts as soon as build:app is done, not the whole build stage
-
-test:e2e:
-  stage: test
-  needs: [build:app, build:docker]
-```
-
-### Child pipelines (monorepo)
-```yaml
 trigger:backend:
   trigger:
     include: backend/.gitlab-ci.yml
-    strategy: depend   # the parent waits for the child pipeline to finish
+    strategy: mirror
   rules:
-    - changes:
-        - backend/**/*
+    - changes: ["backend/**/*"]
 ```
 
-### Shared templates
+Pin a component to a version and an included project to a commit. `ref: main` lets another project change this pipeline without review.
+
+## Cloud access without stored keys
+
+```yaml
+deploy:aws:
+  id_tokens:
+    AWS_TOKEN: { aud: "https://gitlab.example.com" }
+  script: ./scripts/assume-role-and-deploy.sh
+```
+
+On the cloud side, limit the trust to the project and to the protected branch (`sub` claim). A trust on the whole instance gives every project the role.
+
+Variables that remain: masked, hidden and protected, limited to one environment. `echo`, `set -x` or `CI_DEBUG_TRACE` can still leak them.
+
+## Security templates
+
 ```yaml
 include:
-  - project: 'infra/ci-templates'
-    ref: main
-    file: '/templates/docker-build.yml'
-  - template: 'Security/SAST.gitlab-ci.yml'
+  - template: Jobs/SAST.gitlab-ci.yml
+  - template: Jobs/Secret-Detection.gitlab-ci.yml
+  - template: Jobs/Dependency-Scanning.v2.gitlab-ci.yml
+  - template: Jobs/Container-Scanning.gitlab-ci.yml
 ```
 
-## 6. Environments and deployments
+These jobs report and do not block (`allow_failure: true`). Blocking needs a merge request approval policy or your own job: see `devsecops-pipeline`. The dependency template without `v2` uses Gemnasium, which is deprecated. Some scanners depend on the GitLab tier.
 
-```yaml
-deploy:review:
-  stage: deploy
-  script: ./scripts/deploy-review.sh $CI_ENVIRONMENT_SLUG
-  environment:
-    name: review/$CI_COMMIT_REF_SLUG
-    url: https://$CI_ENVIRONMENT_SLUG.preview.example.com
-    on_stop: stop:review
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+## Runners
 
-stop:review:
-  stage: deploy
-  script: ./scripts/teardown-review.sh $CI_ENVIRONMENT_SLUG
-  environment:
-    name: review/$CI_COMMIT_REF_SLUG
-    action: stop
-  when: manual
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-```
-
-## 7. Built-in security
-
-Enable the native scanners through the official templates:
-```yaml
-include:
-  - template: Security/SAST.gitlab-ci.yml
-  - template: Security/Dependency-Scanning.gitlab-ci.yml
-  - template: Security/Container-Scanning.gitlab-ci.yml
-  - template: Security/Secret-Detection.gitlab-ci.yml
-```
-
-**Sensitive variables:**
 ```bash
-# Through the CLI
-glab variable set MY_SECRET "valeur" --masked --protected --project monprojet
+gitlab-runner register --non-interactive --url https://gitlab.example.com \
+  --token "$RUNNER_TOKEN" --executor docker --docker-image alpine:3.23
 ```
-In the UI: Settings > CI/CD > Variables → check `Masked` + `Protected`.
 
-## Guardrails and anti-patterns
+- With a `glrt-` token, tags, protection and locking are set in GitLab when the runner is created. `--tag-list` no longer applies.
+- `privileged = true` gives a job root on the host. Keep it on an isolated runner that only serves protected branches, or build with BuildKit rootless.
+- Never share a runner between public forks and production deployments.
+- `docker+machine` is deprecated: use the autoscaler (Fleeting) or the Kubernetes executor.
 
-| Anti-pattern | Consequence | Fix |
-|---|---|---|
-| Using `only/except` | Unpredictable behavior on MRs | Migrate to `rules:` |
-| Artifacts without `expire_in` | Storage saturation | Always set `expire_in` |
-| Plain-text secrets in the script | Leak in the logs | Masked + protected variables |
-| A single 500-line `.gitlab-ci.yml` | Unreadable, impossible to maintain | `include:local:` per domain |
-| Cache without `key:files:` | Cache invalidated or wrongly reused | Key on the lock file |
-| `when: always` on cleanup jobs | Runs even when upstream fails | `when: on_failure` or explicit `needs:` |
-| No `interruptible: true` on build jobs | Saturated runner queues | Mark the jobs as cancellable |
+## Traps
 
-## 2026 best practices
+| Trap | Fix |
+|---|---|
+| `only` / `except` | `rules:`. The two cannot be mixed in one job |
+| `rules:` without a match | The job disappears silently. Read the rules from top to bottom: the first match wins |
+| Manual job that blocks the pipeline | With `rules`, a manual job is blocking unless `allow_failure: true` |
+| Cleanup job skipped after a failure | `when: always` |
+| Review app never removed | `environment:on_stop` and `auto_stop_in: 1 week` |
 
-- **Pipeline Component Catalog** (GitLab 16.9+): publish reusable components in the Catalog rather than `include:remote` templates.
-- **CI/CD Catalog**: prefer `component:` over `include:project:` for semantic versioning.
-- **`id_tokens:`** (OIDC): replace static tokens for cloud auth (AWS, Azure, GCP) with short-lived OIDC tokens.
-- **Merge Train**: enable it on high-traffic protected branches to avoid post-merge regressions.
-- **`dast_configuration:`**: point to a review environment for DAST rather than a hard-coded URL.
-- Validate the pipeline before pushing: the GitLab **pipeline editor** (*Validate* tab) simulates the syntax and the rules. For a real local run, the third-party tool `gitlab-ci-local`.
+## Check
 
-> `gitlab-runner exec` was **removed** in GitLab Runner 16.0. The command no longer exists; it is still quoted in a lot of outdated documentation.
+`glab ci lint`, or the pipeline editor. `gitlab-ci-local` runs jobs on your machine. `gitlab-runner exec` no longer exists.
+
+Sources: docs.gitlab.com/ci/yaml, docs.gitlab.com/ci/components, docs.gitlab.com/ci/secrets/id_token_authentication.

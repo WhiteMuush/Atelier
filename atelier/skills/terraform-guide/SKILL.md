@@ -1,272 +1,162 @@
 ---
 name: terraform-guide
-description: Terraform guide for Infrastructure as Code, modules, state management, workspaces and best practices. Use when the user writes Terraform, designs modules or manages cloud infrastructure. Also triggers on "terraform", "infrastructure as code", "terraform plan", "terraform apply", "terraform module", "tfstate", "HCL".
+description: Terraform and OpenTofu code, modules and state. Use for plans, backends, locking, imports, refactoring, providers, drift, tests. Triggers on "Terraform", "OpenTofu", ".tf", "tfstate", "terraform plan", "HCL".
 ---
 
 # Terraform guide
 
-## 1. Operational workflow (numbered steps)
+Commands are the same with `tofu`, but some recent features differ: check which tool the project uses before writing code.
 
-1. **Initialize**, configure the backend and download the providers.
-   ```bash
-   terraform init -upgrade          # first time or provider update
-   terraform init -reconfigure      # change backend without migrating the state
-   ```
-2. **Validate**, check the syntax before planning.
-   ```bash
-   terraform validate
-   terraform fmt -recursive         # format the whole directory
-   ```
-3. **Plan**, always save the plan for a deterministic apply.
-   ```bash
-   terraform plan -out=tfplan.bin
-   terraform show -json tfplan.bin | jq '.resource_changes[] | select(.change.actions != ["no-op"])'
-   ```
-4. **Apply**, only from the saved plan.
-   ```bash
-   terraform apply tfplan.bin
-   ```
-5. **Check for drift**, detect divergences between state and reality.
-   ```bash
-   terraform plan -refresh-only     # see what changed outside Terraform
-   terraform apply -refresh-only    # resync the state without modifying resources
-   ```
-6. **Destroy cleanly**, target first, never in bulk without review.
-   ```bash
-   terraform destroy -target=module.networking.azurerm_subnet.main
-   ```
+## Workflow
 
----
-
-## 2. Recommended project structure
-
-```
-infrastructure/
-├── environments/
-│   ├── dev/
-│   │   ├── main.tf          # module calls
-│   │   ├── variables.tf
-│   │   ├── terraform.tfvars
-│   │   └── backend.tf
-│   ├── staging/
-│   └── production/
-├── modules/
-│   ├── networking/          # one module = one responsibility
-│   │   ├── main.tf
-│   │   ├── variables.tf
-│   │   └── outputs.tf
-│   ├── database/
-│   └── app-service/
-└── shared/
-    └── versions.tf          # provider version constraints
-```
-
-**Splitting criterion**: one module per "functional domain" (network, storage, compute). Avoid 1-resource modules (over-splitting) and "all-in-one" modules (tight coupling).
-
----
-
-## 3. Reusable module, complete example
-
-```hcl
-# modules/app-service/variables.tf
-variable "app_name"           { type = string }
-variable "environment"        {
-  type    = string
-  validation {
-    condition     = contains(["dev", "staging", "production"], var.environment)
-    error_message = "Accepted values: dev, staging, production."
-  }
-}
-variable "sku"                { type = string; default = "B1" }
-variable "location"           { type = string }
-variable "resource_group_name"{ type = string }
-variable "app_settings"       { type = map(string); default = {} }
-
-# modules/app-service/main.tf
-locals {
-  common_tags = {
-    Environment = var.environment
-    ManagedBy   = "terraform"
-    Application = var.app_name
-  }
-}
-
-resource "azurerm_service_plan" "this" {
-  name                = "plan-${var.app_name}-${var.environment}"
-  location            = var.location
-  resource_group_name = var.resource_group_name
-  os_type             = "Linux"
-  sku_name            = var.sku
-  tags                = local.common_tags
-}
-
-resource "azurerm_linux_web_app" "this" {
-  name                = "app-${var.app_name}-${var.environment}"
-  location            = var.location
-  resource_group_name = var.resource_group_name
-  service_plan_id     = azurerm_service_plan.this.id
-  tags                = local.common_tags
-
-  site_config {
-    always_on = var.environment == "production"
-    application_stack { dotnet_version = "8.0" }
-  }
-
-  app_settings = var.app_settings
-}
-
-# modules/app-service/outputs.tf
-output "app_url"     { value = "https://${azurerm_linux_web_app.this.default_hostname}" }
-output "app_id"      { value = azurerm_linux_web_app.this.id }
-output "plan_id"     { value = azurerm_service_plan.this.id }
-```
-
-Call from an environment:
-```hcl
-module "api" {
-  source              = "../../modules/app-service"
-  app_name            = "myapi"
-  environment         = "production"
-  sku                 = "P1v3"
-  location            = azurerm_resource_group.main.location
-  resource_group_name = azurerm_resource_group.main.name
-}
-```
-
----
-
-## 4. State management
-
-### Remote backend with locking (Azure)
-```hcl
-# environments/production/backend.tf
-terraform {
-  backend "azurerm" {
-    resource_group_name  = "rg-terraform-state"
-    storage_account_name = "stterraformstprod"
-    container_name       = "tfstate"
-    key                  = "myapp.production.tfstate"
-    use_azuread_auth     = true   # avoids account keys (2025+)
-  }
-}
-```
-
-### S3 + DynamoDB backend (AWS)
-```hcl
-terraform {
-  backend "s3" {
-    bucket         = "myco-tfstate-prod"
-    key            = "myapp/production/terraform.tfstate"
-    region         = "eu-west-1"
-    encrypt        = true
-    use_lockfile   = true   # native S3 locking (Terraform 1.10+)
-  }
-}
-```
-
-> `dynamodb_table` has been deprecated since Terraform 1.11: locking now goes through a
-> lock file in the bucket itself. One less DynamoDB table to provision and pay for.
-
-### State management commands
 ```bash
-terraform state list                              # all resources
-terraform state show azurerm_linux_web_app.this   # details of one resource
-terraform state mv  module.old.res module.new.res # rename without recreating
-terraform state rm  azurerm_resource_group.legacy # remove from state without destroying
-terraform import    azurerm_resource_group.legacy /subscriptions/.../rg-name
+terraform init                                   # follows .terraform.lock.hcl
+terraform fmt -recursive && terraform validate
+terraform plan -out=tfplan
+terraform show -json tfplan | jq -r '.resource_changes[] | select(.change.actions != ["no-op"]) | "\(.change.actions | join("+")) \(.address)"'
+terraform apply tfplan                           # exactly what was reviewed
 ```
 
----
+- **Read each `delete` and `delete+create`** before applying. A changed `name` or `location` often replaces the resource, with its data.
+- `init -upgrade` changes provider versions: only on purpose, in its own commit.
+- `-target` is for repairs, not for daily work: it leaves the rest unverified.
+- To remove an environment: `terraform plan -destroy -out=tfplan`, review, apply.
+- A saved plan contains secrets in clear text. Short life in CI, never in Git.
 
-## 5. Provider versions and constraints
+## Layout
+
+```
+environments/
+  prod/      main.tf  backend.tf  versions.tf  terraform.tfvars
+  staging/
+modules/
+  web-app/   main.tf  variables.tf  outputs.tf  versions.tf  tests/
+```
+
+One state per environment and per lifecycle (network, data, application). A small state gives a fast plan and a small blast radius. Workspaces share one backend and one set of rights: keep them for short-lived copies, not for production.
+
+## Module
 
 ```hcl
-# shared/versions.tf, to copy into each environment
 terraform {
-  required_version = ">= 1.7, < 2.0"
+  required_version = ">= 1.11"
   required_providers {
     azurerm = {
       source  = "hashicorp/azurerm"
-      version = "~> 5.1"
-    }
-    random = {
-      source  = "hashicorp/random"
-      version = "~> 3.6"
+      version = "~> 5.0"
     }
   }
 }
+
+variable "name" {
+  description = "Short application name, used in resource names."
+  type        = string
+}
+
+variable "environment" {
+  description = "Target environment."
+  type        = string
+  validation {
+    condition     = contains(["dev", "staging", "prod"], var.environment)
+    error_message = "Use dev, staging or prod."
+  }
+}
+
+variable "resource_group" {
+  description = "Resource group that receives the application."
+  type = object({
+    name     = string
+    location = string
+  })
+}
+
+resource "azurerm_service_plan" "this" {
+  name                = "plan-${var.name}-${var.environment}"
+  resource_group_name = var.resource_group.name
+  location            = var.resource_group.location
+  os_type             = "Linux"
+  sku_name            = var.environment == "prod" ? "P1v3" : "B1"
+}
+
+resource "azurerm_linux_web_app" "this" {
+  name                = "app-${var.name}-${var.environment}"
+  resource_group_name = var.resource_group.name
+  location            = var.resource_group.location
+  service_plan_id     = azurerm_service_plan.this.id
+  https_only          = true
+
+  identity {
+    type = "SystemAssigned"
+  }
+
+  site_config {
+    minimum_tls_version = "1.2"
+    application_stack {
+      dotnet_version = "10.0"
+    }
+  }
+}
+
+output "principal_id" {
+  description = "Identity to grant access to."
+  value       = azurerm_linux_web_app.this.identity[0].principal_id
+}
 ```
 
-Lock the `.terraform.lock.hcl` in Git, it guarantees reproducible builds.
+- A module declares its provider needs, never a `provider` block.
+- A block on one line holds one argument only. `{ type = string; default = "x" }` is not valid HCL.
+- `for_each` on stable keys, not `count` on a list: removing the first element with `count` recreates all the others.
+- azurerm 5 no longer registers resource providers by default. Register them, or set `resource_provider_registrations`.
 
-> **Migration 3.x → 5.x**: azurerm has gone through two major versions since 3. Version 4.0 makes `subscription_id`
-> mandatory in the provider block and replaces `skip_provider_registration` with
-> `resource_provider_registrations`. Do not skip these two steps without reading the upgrade guides.
-
----
-
-## 6. Guardrails and common pitfalls
-
-| Pitfall | Symptom | Remedy |
-|-------|----------|--------|
-| Local state / committed to Git | Team conflicts, exposed secrets | Remote backend + `.gitignore` on `*.tfstate*` |
-| `terraform apply` without a saved plan | Inconsistent apply if the state changed in the meantime | Always `-out=tfplan.bin` + `apply tfplan.bin` |
-| Hard-coding secrets in HCL | Secrets in Git | `var` + Key Vault / Secrets Manager or `sensitive = true` |
-| Modules too fine-grained (1 resource) | Composition overhead, nested calls | Group by functional domain |
-| `terraform destroy` without `-target` | Destruction of the whole infra | Always target or use isolated workspaces |
-| Ignored drift | Real state diverges from the plan | Weekly `plan -refresh-only` in CI |
-| No `lifecycle.prevent_destroy` on critical resources | Accidental deletion of database/storage | Add `prevent_destroy = true` on stateful resources |
+## State
 
 ```hcl
-# Protect a critical database
-resource "azurerm_postgresql_flexible_server" "main" {
-  # ...
-  lifecycle {
-    prevent_destroy = true
+terraform {
+  backend "s3" {
+    bucket       = "acme-tfstate-prod"
+    key          = "shop/terraform.tfstate"
+    region       = "eu-west-1"
+    encrypt      = true
+    use_lockfile = true
   }
 }
 ```
 
----
+`use_lockfile` needs Terraform 1.10 or later and replaces the DynamoDB table, now deprecated. On Azure: `backend "azurerm"` with `use_azuread_auth = true`. Turn on versioning of the bucket: it is the backup.
 
-## 7. 2026 best practices
+**The state holds secrets in clear text**, even with `sensitive = true`, which only hides the display. Limit who reads it. For new code, use `ephemeral` values and write-only arguments (`*_wo`), which stay out of the state.
 
-- **Pin provider versions** via `.terraform.lock.hcl` (committed to Git).
-- **Secrets**: never put them in `.tfvars`; use `sensitive = true` + CI injection (`TF_VAR_*` env vars).
-- **Systematic tagging**: `locals` module with `common_tags` inherited by all resources.
-- **Sensitive outputs**: mark them `sensitive = true` to avoid plaintext logs.
-- **CI/CD**: `terraform plan` on PR (automatic comment), `terraform apply` only on merge to main.
-- **Workspaces**: reserved for ephemeral environments (feature branches), do not use them for prod/staging (prefer separate folders with their own state).
-- **Tflint + Checkov**: linting and security scanning before the plan.
-  ```bash
-  tflint --recursive
-  checkov -d . --framework terraform
-  ```
+Change the state with code, visible in the plan and in the review, rather than with `state mv`, `state rm` and `import`:
 
----
+```hcl
+moved {
+  from = azurerm_service_plan.main
+  to   = azurerm_service_plan.this
+}
 
-## 8. Quick reference commands
+import {
+  to = azurerm_resource_group.legacy
+  id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/legacy"
+}
 
-```bash
-# Init & format
-terraform init -upgrade && terraform fmt -recursive && terraform validate
-
-# Safe plan
-terraform plan -var-file=environments/prod.tfvars -out=tfplan.bin
-
-# Plan inspection
-terraform show tfplan.bin                   # human readable
-terraform show -json tfplan.bin | jq '.'   # JSON for scripts
-
-# State ops
-terraform state list
-terraform state show <resource_address>
-terraform state mv   <src> <dst>
-terraform state rm   <resource_address>
-
-# Import an existing resource
-terraform import <resource_address> <cloud_id>
-
-# Drift
-terraform plan -refresh-only
+removed {
+  from = azurerm_storage_account.old
+  lifecycle {
+    destroy = false
+  }
+}
 ```
+
+A lock left by a dead run: check that nobody is applying, then `terraform force-unlock <id>`. Copy the state first (`terraform state pull > backup.tfstate`).
+
+## CI
+
+Plan on the pull request with a read-only identity, apply after merge with another one, both through OIDC. Apply the plan that was reviewed. A nightly `plan -detailed-exitcode` finds drift: 0 none, 2 changes, 1 error.
+
+`prevent_destroy = true` on databases and storage, plus the deletion lock of the cloud: the first one disappears with the block of code.
+
+## Check
+
+`terraform fmt -check -recursive`, `terraform validate`, `tflint --recursive`, `trivy config .` or `checkov -d .`, and `terraform test` for modules.
+
+Sources: developer.hashicorp.com/terraform/language, opentofu.org/docs, azurerm 5.0 upgrade guide.
