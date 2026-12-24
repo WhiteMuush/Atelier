@@ -1,6 +1,6 @@
 ---
 name: logging-setup
-description: Use when setting up or reviewing infrastructure and application logs, with a mandatory console presentation format (Ansible contract: TASK, outcomes, PLAY RECAP), stdout/stderr destination, run log, levels, secret redaction, rotation and retention. Covers Ansible, systemd and CI/CD specifics, and points to collecte.md for aggregated logs. Triggers on "logs", "logging", "journaling", "log_path", "no_log", "logrotate", "journald", "structured logging", "log aggregation", "retention", "observability".
+description: Logs of scripts, services and pipelines. Use for output format, levels, secrets in logs, rotation, retention, journald, structured logs. Triggers on "logs", "logging", "journald", "logrotate", "no_log", "log aggregation".
 ---
 
 # Setting up logs
@@ -89,7 +89,7 @@ Choose the level according to who must react. On the console side, `fatal:` and 
 - **An error caught and rethrown is logged twice.** Log where you decide what to do, propagate elsewhere.
 - **ERROR in a retry loop**: the collector receives thousands of lines and the alert becomes unusable. Log WARN on each attempt, ERROR only once when giving up.
 
-The level must be changeable **without redeployment**: an environment variable read at startup at minimum, an admin endpoint if the service is slow to restart.
+Timestamps are ISO 8601, in UTC. The level must be changeable **without redeployment**: an environment variable read at startup at minimum, an admin endpoint if the service is slow to restart.
 
 ## 3. Secrets and personal data
 
@@ -138,18 +138,6 @@ The official reference doc is the appendix [Logging Ansible output](https://docs
 - Secrets are masked by the platform only if they are declared as such. A derived value (base64-encoded, concatenated) is no longer masked.
 - Do not enable maximum verbosity (Ansible `-vvv`, `set -x`, `CI_DEBUG_TRACE`) on a run that handles credentials.
 - Job logs have a short retention: archive as an artifact whatever must serve a post-mortem.
-
-## Anti-patterns
-
-| Anti-pattern | Consequence | Fix |
-|---|---|---|
-| Logging the entire request or response object | Token and personal data leaks | Field allowlist |
-| `copytruncate` by default | Lines lost at every rotation | Reopen signal in `postrotate` |
-| DEBUG left active in production | Volume, cost, exposed secrets | Level driven by an environment variable |
-| Timestamps in local time | Correlation impossible across regions | ISO 8601 UTC with milliseconds |
-| Home-made markers invented for each project | Every log reads differently | The Ansible contract from `makefile-builder`, no exceptions |
-| Truncating the log file at startup | Loss of history, including the run that failed | Open in append mode |
-| `trap ... EXIT` set without chaining | The previous cleanup is silently overwritten | Chain onto the existing trap |
 
 ## Review checklist
 

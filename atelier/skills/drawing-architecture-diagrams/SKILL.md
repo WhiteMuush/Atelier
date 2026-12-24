@@ -1,6 +1,6 @@
 ---
 name: drawing-architecture-diagrams
-description: Use when a README, a doc or a presentation needs a readable architecture diagram with the tools' logos, in the draw.io style, or when a Mermaid diagram is considered too technical or unclear. Triggers on "schematic", "diagram", "architecture", "draw.io", "logos", "README image", "simpler diagram".
+description: Architecture diagrams with logos, as SVG. Use when a README, a doc or a presentation needs a readable diagram. Triggers on "architecture diagram", "schematic", "draw.io", "logos", "README image".
 ---
 
 # Architecture diagrams with logos
@@ -20,11 +20,12 @@ A single diagram that tells the system's story from left to right, with the **of
 ## Tool
 
 ```bash
-~/.claude/skills/drawing-architecture-diagrams/setup.sh     # once, creates the venv
-~/.cache/drawing-architecture-diagrams/venv/bin/python spec.py docs/architecture.svg
+SKILL=/path/to/drawing-architecture-diagrams      # the folder of this file
+"$SKILL/setup.sh"                                 # once, creates the venv
+PYTHONPATH="$SKILL" ~/.cache/drawing-architecture-diagrams/venv/bin/python spec.py docs/architecture.svg
 ```
 
-`diagram.py` provides `Diagram(w, h)` with `frame`, `node`, `person`, `arrow`, `text`, `save`, and `zoom(png, box)`. The docstring at the top of the file gives a complete example. `save` also writes a PNG to `~/.cache/drawing-architecture-diagrams/`: **that is the one you look at** with the Read tool.
+`diagram.py` provides `Diagram(w, h)` with `frame`, `node`, `person`, `arrow`, `text`, `save`, and `zoom(png, box)`. The docstring at the top of the file gives a complete example. `save` also writes a PNG to `~/.cache/drawing-architecture-diagrams/`: **that is the one you look at**.
 
 ## Steps
 

@@ -1,6 +1,6 @@
 ---
 name: metrics-setup
-description: Use when designing application and infrastructure metrics, with a mandatory naming convention, choice of type (counter, gauge, histogram), control of label cardinality, RED and USE methods, buckets and quantiles. Complements prometheus-grafana-setup, which covers the tooling. Triggers on "metrics", "measurements", "instrument", "cardinality", "labels", "counter", "gauge", "histogram", "quantile", "p95", "RED", "USE", "SLI", "SLO", "observability".
+description: Metric design. Use to name metrics, choose a type, limit label cardinality, apply RED and USE, set histogram buckets and SLOs. Triggers on "metrics", "cardinality", "histogram", "p95", "SLI", "SLO", "instrument".
 ---
 
 # Designing metrics
@@ -106,20 +106,6 @@ Do not instrument what nobody will look at: every metric costs storage and atten
 | Where the time went between services | **Trace** (`tracing-setup`) |
 
 Counting events by querying logs is expensive and slow to answer. Conversely, adding a high-cardinality label to find a specific case destroys the metric. Each question has its signal.
-
-## Anti-patterns
-
-| Anti-pattern | Consequence | Fix |
-|---|---|---|
-| Identifier or raw URL as a label | Cardinality explosion, saturated server | Templated path, identifiers in the logs |
-| Unit missing from the name or non-standard | Ambiguous reading, silent conversions | `_seconds`, `_bytes`, `_ratio` |
-| Environment written into the name | Aggregation impossible | `env` label |
-| Error counter separate from the main counter | Wrong or unstable error rate | `status` label on the counter |
-| Buckets left at the default | SLO cannot be measured | A bucket at the objective's value |
-| Averaging quantiles across instances | Wrong number, presented as correct | Aggregate the buckets then compute |
-| Sampled gauge used to detect a spike | The spike slips between two scrapes | Count the event |
-| Saturation not measured | The problem is discovered once saturated | Measure the queue |
-| Metrics created but never looked at | Storage cost and noise | Delete what serves neither a dashboard nor an alert |
 
 ## Review checklist
 

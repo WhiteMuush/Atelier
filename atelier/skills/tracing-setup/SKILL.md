@@ -1,6 +1,6 @@
 ---
 name: tracing-setup
-description: Use when setting up distributed tracing with OpenTelemetry, W3C traceparent context propagation, span naming and granularity, attributes, error handling, head and tail sampling, correlation with logs and metrics. Triggers on "trace", "tracing", "distributed traces", "OpenTelemetry", "OTel", "span", "traceparent", "trace_id", "sampling", "trace sampling", "Jaeger", "Tempo", "latency between services", "observability".
+description: Distributed tracing with OpenTelemetry. Use for context propagation, span names, attributes, errors, sampling, link with logs and metrics. Triggers on "tracing", "OpenTelemetry", "OTel", "span", "trace_id", "traceparent", "Tempo", "Jaeger".
 ---
 
 # Distributed tracing
@@ -46,11 +46,11 @@ What to split into spans:
 
 What not to split: every function. A 400-span trace is unreadable, expensive, and says nothing more than a trace with 20 well-placed spans. Granularity gets finer where an investigation actually lacked information.
 
-Follow the **OpenTelemetry semantic conventions** for standard attributes (`http.request.method`, `server.address`, `db.system`). A home-made attribute where a convention exists costs compatibility with all the tooling.
+Follow the **OpenTelemetry semantic conventions** for standard attributes (`http.request.method`, `server.address`, `db.system.name`). A home-made attribute where a convention exists costs compatibility with all the tooling.
 
 ## Attributes, events, errors
 
-- **Attributes describe the span**, events timestamp a fact inside it. An exception is an event, not an attribute.
+- **Attributes describe the span.** An exception is not an attribute: recent conventions record it as a log linked to the span, and older libraries as a span event.
 - **A failed span carries an explicit error status.** Without it, it is counted as successful in every derived statistic.
 - **The error is marked where it is handled**, not at every level that relays it. Otherwise a single failure shows up as ten.
 - The same prohibitions as for logs apply to attributes: **no secret, no token, no personal data, no entire request body**. Traces are exported to a third-party backend, often less protected than logs.
@@ -82,21 +82,6 @@ This is what turns three separate tools into an investigation chain.
 3. The same correlation identifier therefore crosses all three signals. Without it, each tool has to be searched by hand.
 
 See `logging-setup` for the `trace_id` field on the logs side, and `metrics-setup` for the division of roles.
-
-## Anti-patterns
-
-| Anti-pattern | Consequence | Fix |
-|---|---|---|
-| Propagation broken at a boundary | Orphan traces, illusion of coverage | Validate a `trace_id` end to end |
-| Context in the message body | Business coupling, forgotten by other producers | Message headers |
-| Identifier in the span name | Unmanageable cardinality on the backend | Templated name, identifier as an attribute |
-| One span per function | Unreadable traces, high cost | Process boundaries and inputs/outputs |
-| Error marked at every level | One failure counts as ten | Mark it where it is handled |
-| Error status not set | The failed span looks like a success | Explicit status plus exception event |
-| SQL query or entire body as an attribute | Data leak to a third-party backend | Operation and table only |
-| Sampling decided per service | Traces with holes | `parent-based` everywhere |
-| Uniform sampling | Rare incidents are never captured | 100% of errors and slow traces |
-| No `trace_id` in the logs | No link between the signals | Inject the context into the logger |
 
 ## Review checklist
 

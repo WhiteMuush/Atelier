@@ -1,6 +1,6 @@
 ---
 name: bash-script-builder
-description: Use when writing infrastructure and DevOps automation shell scripts, with mandatory splitting into functions and files, stdout/stderr contract, idempotence, guardrails on operations that cut off access, log files and exit codes. Triggers on "bash script", "shell script", ".sh", "Makefile", "automate", "deployment script", "admin script", "shellcheck".
+description: Shell scripts for infrastructure. Use for functions and files, stdout and stderr, idempotence, guardrails on risky operations, shellcheck. Triggers on "bash script", "shell script", ".sh", "shellcheck", "deployment script".
 ---
 
 # DevOps bash scripts
@@ -114,22 +114,9 @@ fi
 
 Also watch out for APIs that refuse an enable flag on a resource that is already enabled: the flag is only passed the first time, later updates only touch the attributes.
 
-## Log file
-
-A badly done `--log-file` destroys the information it claims to keep.
-
-| Rule | Why |
-|---|---|
-| Open in **append** mode, never truncate | `: > "$LOG_FILE"` erases the history, and the lines already written during validation |
-| Timestamped header per run | Separates runs in a cumulative file |
-| Timestamp **per line** | A log is used to correlate with an incident |
-| Strip ANSI sequences | The terminal keeps its colors, the file stays readable and copyable |
-| `chmod 600` | A log of infra operations has no reason to be readable by everyone |
-| Never log a sensitive value | A helper that prints the full command line captures tokens passed as arguments |
-
-If the redirection goes through `tee` and a process substitution, plan for draining before the shell exits, otherwise the end of the log is missing.
-
 ## Output readable by a human and by a machine
+
+Log file of a run (append, timestamps, no colors, `chmod 600`): the rules are in `logging-setup`.
 
 **The exit code is the machine interface**: 0 if everything is compliant, non-zero otherwise. This is what lets you plug the script into a CI.
 
@@ -153,14 +140,7 @@ Run `shellcheck -x` every time, and wire it into a `make lint` target. The `-x` 
 
 On the Makefile side: variables coming from an `include` become Make variables and **win over the environment**. `VAR=x make target` has no effect, you must write `make target VAR=x`. And `$(MAKEFILE_LIST)` contains the included files, not only the Makefile.
 
-## Common mistakes
+## Two more
 
-| Mistake | Consequence |
-|---|---|
-| Logging to stdout in a captured function | The return value contains the log |
-| Cutting the old access before testing the new one | Locked out of the managed resource |
-| Creating an identity and considering it operational | An empty or unattached group opens no access |
-| `if` without `else` before an enable command | The API refuses on the second pass, the script breaks |
-| Truncating the log file at startup | Loss of the history and of the lines already written |
-| Confirming at every step of a batch | The operator ends up approving without reading |
-| `exit 0` when the user refuses | The caller can no longer tell "done" from "refused" |
+- Confirming at every step of a batch: the operator ends up approving without reading. Ask once, with the full list.
+- `exit 0` when the user refuses: the caller can no longer tell "done" from "refused".

@@ -1,6 +1,6 @@
 ---
 name: building-obsidian-doc-vault
-description: Use when creating, reorganizing or extending an Obsidian vault of technical documentation (cheat sheets, procedures, how-to notes), when the Obsidian graph is unreadable, wrongly colored or rearranges itself on every opening, or when Claude must find the user's usual methods in their notes. Triggers on "Obsidian", "vault", "graph view", "graph.json", "cheat sheet", "quick docs", "knowledge base".
+description: Obsidian vaults of technical notes. Use to create or reorganize a vault, fix an unreadable graph, or find the user's usual methods in their notes. Triggers on "Obsidian", "vault", "graph view", "cheat sheet".
 ---
 
 # Quick-docs Obsidian vault
@@ -12,7 +12,7 @@ A strict tree: hub, themes, sub-themes, notes. The graph stays readable as long 
 - One folder per theme or sub-theme, holding a note named **exactly** like the folder (`Kubernetes/Manifests/Manifests.md`) that lists its children as `[[...]]`.
 - The hub, at the root, lists only the top-level themes.
 - Note names start with their theme (`Terraform State GitLab`), so they are unique across the vault.
-- Nothing else: no frontmatter, no templates, no `CLAUDE.md`. The pointer to the vault goes in Claude's memory, which then searches by folder and note name.
+- Nothing else: no frontmatter, no templates, no instruction file for an agent. The agent searches by folder and note name.
 
 ## Note format
 
