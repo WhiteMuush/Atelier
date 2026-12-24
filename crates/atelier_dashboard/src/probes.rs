@@ -1159,10 +1159,6 @@ mod tests {
             r#"[{"Names":["demo-web-1"],"State":"running","Status":"Up","Image":"nginx"}]"#;
         let containers = parse_containers(output).expect("podman output is parsed");
         assert_eq!(containers[0].name, "demo-web-1");
-        assert_eq!(
-            compose_project(Path::new("/tmp/Atelier Demo!")),
-            "atelierdemo"
-        );
     }
 
     #[test]

@@ -299,6 +299,11 @@ services:
     }
 
     #[test]
+    fn names_a_project_after_its_folder() {
+        assert_eq!(folder_name(Path::new("/tmp/Atelier Demo!")), "atelierdemo");
+    }
+
+    #[test]
     fn builds_a_monorepo_image_from_the_root() {
         let text = "FROM node\nCOPY --from=build /out /out\nCOPY package.json apps/api ./\n";
         let at_root = |path: &Path| {
